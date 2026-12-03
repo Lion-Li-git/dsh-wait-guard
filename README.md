@@ -14,15 +14,16 @@ dsh plugin --profile <profile> add github:Lion-Li-git/dsh-wait-guard
 
 ## 它解决什么
 
-七件事，全部走宿主平面的 `tools/pre-execute` / `tools/post-execute`，不改任何工具实现。
+八件事，全部走宿主平面的 `tools/pre-execute` / `tools/post-execute`，不改任何工具实现。
 
 1. **`job_output` 的 `wait: true` 变成有预算的探测**：单次 ≤ 20 秒；只允许在任务开始后 2 分钟内；同一个任务累计 ≤ 40 秒。超出的调用立即被拒（1ms 级），并把「结束回合、等完成通知」写进拒绝理由。
 2. **嵌套在 `run_code` 里的前台 `pwsh`**：如果它的 `timeoutMs` 超过 `run_code` 的程序截止时间（默认 120000ms），直接拒绝——那条命令会在截止点被连带中止，等也白等。
 3. **`run_code` 的耗时反馈**：程序在前台占用超过 45 秒，或撞到 `execution deadline reached`，结果后追加一段说明：那是程序自己的预算（可调），不是任务上限；长活应该 `run_in_background` 然后结束回合。
 4. **状态轮询熔断**：同一 agent 在 120 秒内连续 4 次「只查状态」就 `deny`——`run_code` / 直接 `pwsh` 的命令体只读 job 状态、日志尾巴、进程列表、时钟，且不含写操作；直接的无 wait `job_output` 也算。拒绝理由要求「用已知状态直接回答、说明 job 仍在跑、结束 turn」，第 2 次拒绝升级为「后续每次探针都会被拒」。任何写操作/工作型命令（`git add`、`npm run`、`node tools/`、`write`/`edit`、`Start-Process` 等）把计数清零；超过 120 秒或进入新 turn 自动清零。**只拒绝，不 cancel turn。**
-5. **no-op run_code 熔断**：同一 agent 在 120 秒内连续 3 次「什么也不做」就 `deny`——`run_code` 的 `description` 是 `No-op`、程序是空的/只有 `return`/只有 `console.log("常数")`。拒绝理由要求「不要再调工具，直接把最终回答写进 assistant 文本」。工作调用重置计数；状态探针**不**重置它，所以「空调用 / 查状态」交替也逃不掉。进入新 turn 清零。
+5. **no-op run_code 熔断**：同一 agent 在 120 秒内连续 3 次「什么也不做」就 `deny`——`run_code` 的 `description` 是 `No-op`、程序是空的/只有 `return`/只有常量 `return "done"`/只有注释/只有 `console.log("常数")`。拒绝理由要求「不要再调工具，直接把最终回答写进 assistant 文本」。工作调用重置计数；状态探针**不**重置它，所以「空调用 / 查状态」交替也逃不掉。进入新 turn 清零。另外，**成功的**空调用结果后也会追加一句纠正（「这个程序只打印了常量，什么也没做；收尾请写纯文本」），因为放行的前两次会以「ok/done」进转录，长会话会把它当成收尾仪式复制。
 6. **JS 解析错误提示**：`run_code` 报 `Expected ',', got 'ident'` / `Unexpected token` / `Invalid or unexpected token` 时，追加「模板字符串反引号」提示，并报出程序里的反引号个数。PowerShell 的 `` `t `` / `` `n ``、Markdown 里的反引号都会提前结束 JS 模板。
 7. **no-op 连续无视拒绝时强制中止 + 自动恢复**：no-op 循环第 2 次被拒后，插件会 `cancel` 当前 turn（不是只回一条错误），并 `followup` 一条 user 角色的「只输出文字、直接回答」消息，让模型在新 turn 里收尾。每 120 秒最多自动恢复一次；恢复后如果又空转，只中止、不再自动 followup，避免恢复本身变成循环。状态探针不走这条路径。
+8. **假工具名拦截**：任何不可能成为工具名的调用（名字含空白、引号、尖括号或 `=`，或名字就是 `acp`）在 `pre-execute` 就被拒绝。长会话里模型会把 ACP 消息锚 `<acp tokens="2.1K" type="tool:bash">m00175</acp>` 复制进调用槽，变成工具名 `acp tokens=`；拒绝理由说明这是消息元数据而不是工具、要求用纯文本收尾。同一 turn 连续出现时只升级措辞，**不** cancel turn——模型下一条通常就恢复。真实工具名（含 `acp_cache`、`mcp__x__y`）不受影响。
 
 ## 为什么要这个
 
@@ -76,7 +77,7 @@ no-op 循环是第三层（session af4c3351，11-13）：
 - **失败即放行**：查不到 jobs 服务、工具名不匹配、参数畸形，一律 `next()`，绝不误伤。
 - **拒绝会让当前 `run_code` 程序中止**（未 catch 的 `ToolCallError`）——这是刻意的停止信号，已经完成的副作用不回滚。
 - **状态探针是启发式**：用 `node -e` 读日志之类的方式不会被识别；它拦的是最常见的 `job_output` / 日志 tail / 进程检查。
-- **no-op 也是启发式**：空程序、`description: "No-op"`、单条 `console.log("常数")` 会被计数；`console.log(j.job.status)` 这类有计算的不算。第一次、第二次空调用放行，第 3 次拒绝。
+- **no-op 也是启发式**：空程序、`description: "No-op"`、只有注释、单条 `console.log("常数")`、只有裸 `return` 或只返回一个常量（`return "done";` / `return 1;` / `return true;`）会被计数；以注释开头但后面有真实语句的程序**不算**（0.3.3 修正：旧版 `^//` 会把这类真实程序误判成空转），`return r.lines.length` 这类有计算的返回不算，模板里带 `${...}` 的返回也不算。第一次、第二次空调用放行，第 3 次拒绝；放行的那两次结果后追加纠正提示。
 - **强制中止只用于 no-op 循环**：第 2 次 no-op 拒绝会 `cancel` 当前 turn（`keepInbox`，保留用户中途消息），并 `followup` 一条 text-only 消息；120 秒内只自动恢复一次。状态探针只 `deny`，不会 cancel turn，也不会插恢复消息。
 - **计数按 turn 重置**：新 turn 的第一条状态探针/空调用从 0 开始，不会继承上一 turn 的计数，避免把正常的新任务当成上一轮的循环。
 - 只影响模型发起的调用；人手动跑的终端/命令不受影响。
@@ -87,10 +88,12 @@ no-op 循环是第三层（session af4c3351，11-13）：
 npm test
 ```
 
-`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`wait: true` 不受探针计数影响、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、no-op 第 3 次拒绝与升级、状态探针不重置 no-op 计数、no-op 第 2 次拒绝后的 cancel/followup、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效。
+`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`wait: true` 不受探针计数影响、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、no-op 第 3 次拒绝与升级、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、no-op 第 2 次拒绝后的 cancel/followup、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效。
 
 ## 版本
 
+- **0.3.4**（2026-12-03）：把「只返回常量」的 `run_code` 计入 no-op。实证：session 3d1cb045（Epirus-Web）当天 117 个 turn 里出现 59 次 `return "done";` 和 14 种变体（`return "ok"` / `return 1;` / `return "report"` 等），描述基本都是 `End`，集中在 turn 尾；0.3.2/0.3.3 的 `/^return;?$/` 只认裸 `return`，于是这些调用被判成「真实工作」，还反过来把 no-op 计数清零，只有 DSH 自带的「重复相同调用」提醒（第 3 次完全相同才触发）能停下来。现在字面量返回（字符串/数字/布尔/null/undefined/空数组/空对象，可带注释行）与裸 `return` 同格处理。
+- **0.3.3**（2026-11-22）：新增假工具名拦截。实证：session 1d1d41c5 的 turn 60–124 里，模型在「Final.」时把 ACP 消息锚复制成工具调用（名字 `acp tokens=`，参数 `{}`），59 次，全部先报 `UNKNOWN_TOOL` 再在下一条恢复；0.3.2 只匹配已知工具名，完全看不到。现在 pre-execute 即拒绝并给出可执行解释；不 cancel turn。同版修正 no-op 误判（`^//` 会把以注释开头的真实程序算成空转）并给成功的空调用追加纠正提示。
 - **0.3.2**（2026-11-15）：状态探针不再 cancel turn（只 deny）；状态/no-op 计数按 turn 重置，避免上一轮的探针计数误伤新任务。
 - **0.3.1**（2026-11-13）：no-op 第 2 次拒绝后强制 `cancel` 当前 turn，并自动 `followup` 一条 text-only 消息；120 秒内最多恢复一次。
 - **0.3.0**（2026-11-13）：新增 no-op `run_code` 熔断（`noopLimit`）；空调用与状态探针互相不重置，交替也逃不掉。

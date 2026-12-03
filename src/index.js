@@ -26,13 +26,21 @@
 //      120 s are denied: answer from the state already known and end the turn.
 //      A work call resets the counter, so normal long tasks are untouched.
 //   5. Three consecutive no-op run_code calls (a constant console.log, an empty
-//      program, or description "No-op") are denied: write the answer in text.
-//      A work call resets both counters; a status probe does not reset the
-//      no-op counter, so alternating the two cannot evade either one.
-//   6. A JS parse error gets a hint naming unescaped backticks.
-//   7. After the second denial of either loop, the turn is cancelled and a
+//      program, a bare/constant return, or description "No-op") are denied:
+//      write the answer in text. A work call resets both counters; a status
+//      probe does not reset the no-op counter, so alternating the two cannot
+//      evade either one.
+//   6. A call whose name cannot be a tool name (whitespace, quotes, angle
+//      brackets or `=`) is denied before it reaches the registry. In long
+//      sessions the model copies the ACP message anchor into the call slot:
+//      `<acp tokens="2.1K" type="tool:bash">m00175</acp>` arrives as the tool
+//      name `acp tokens=`. That is message metadata, not a call; the denial
+//      says so and tells the model to finish with plain text.
+//   7. A JS parse error gets a hint naming unescaped backticks.
+//   8. After the second denial of either loop, the turn is cancelled and a
 //      synthetic user message asks for a text-only answer, so the model cannot
 //      keep emitting denied calls forever. One auto-recovery per 120 s.
+//      Bogus-name denials never cancel: the model recovers on the next step.
 //
 // Everything fails open: unknown tools, missing services, missing jobs.
 //
@@ -57,6 +65,8 @@ const DEFAULTS = Object.freeze({
 
 const DEADLINE_HINT = '[wait-guard] execution deadline reached is run_code own program budget, not a limit on the task or on the command. The nested call was aborted at that deadline; whatever the command already did stays done. For anything that may outlive the program, do not nest it: call pwsh with run_in_background: true, then end the turn - the completion notice opens the next one.';
 
+const NOOP_HINT = '[loop-guard] that program only printed a constant; it did nothing. If you were finishing, write the final answer as plain assistant text next - a turn ends with text, not with a token-only call. This shape is copied from earlier turns: do not repeat it.';
+
 function slowHint(sec, perCallMaxMs) {
 	return '[wait-guard] this program held the turn for ' + sec + 's of foreground work. Anything that long belongs in the background: start it with pwsh({ run_in_background: true }), then end the turn - the completion notice opens the next one. Foreground seconds are latency the user pays for, and the program deadline will kill anything past the default budget.';
 }
@@ -69,10 +79,33 @@ const WORK_RE = /writeFileSync|writeFile\s*\(|appendFileSync|Set-Content|Add-Con
 
 const PARSE_RE = /Expected ',', got 'ident'|Unexpected token|Invalid or unexpected token/i;
 
-// A run_code that does nothing: description "No-op", an empty program, or a
-// single constant console.log. This is the shape of the 11-13 loop (t74/t75).
+// A run_code that does nothing: description "No-op", an empty program, a
+// single constant console.log, or a bare/constant return. The last shape is the
+// turn-end ritual of long sessions (session 3d1cb045, 2026-12-03: 59
+// `return "done";` and 14 variants in 117 turns, always with description
+// "End"), and 0.3.2 treated it as work because `/^return;?$/` only matched a
+// bare return.
 const NOOP_DESC_RE = /^\s*no[\s-]?op\s*$/i;
 const CONST_LOG_RE = /^console\.log\(\s*(["'`])(.*)\1\s*\)\s*;?$/;
+// `return "done";`, `return 1;`, `return true;`, `return `ok`;`, `return [];`.
+// A literal-only return statement does no work; the returned constant becomes
+// the whole tool result ("done"), which is exactly what the absent-turn-end
+// calls produce.
+const CONST_RETURN_RE = /^return\b\s*(?:(["'])(?:\\.|(?!\1)[^\\])*\1|`(?:\\.|[^`\\$]|\$(?!\{))*`|[-+]?(?:\d+(?:\.\d+)?|\.\d+)|true|false|null|undefined|\[\s*\]|\{\s*\})\s*;?$/s;
+
+// No registered tool name can contain whitespace, a quote, an angle bracket or
+// `=`. A call that does is model text that leaked into the call slot: in long
+// sessions the ACP anchor <acp tokens="2.1K" type="tool:bash">m00175</acp>
+// arrives as the name `acp tokens=`, and a truncated bare `acp` is the same
+// tag. Both are message metadata, never tools.
+const BOGUS_NAME_RE = /[\s"'`<>=]/;
+const BOGUS_NAMES = new Set(['acp']);
+
+function bogusName(name) {
+	if (typeof name !== 'string') return false;
+	if (BOGUS_NAMES.has(name)) return true;
+	return BOGUS_NAME_RE.test(name);
+}
 
 function parseHint(code) {
 	const ticks = typeof code === 'string' ? (code.match(/`/g) || []).length : 0;
@@ -94,6 +127,7 @@ function apply(ctx, config) {
 	const probes = new Map();
 	const noops = new Map();
 	const recoveries = new Map();
+	const bogus = new Map();
 
 	const argsOf = (exec) => {
 		const a = exec && exec.arguments;
@@ -219,10 +253,13 @@ function apply(ctx, config) {
 		const desc = typeof a.description === 'string' ? a.description : '';
 		if (NOOP_DESC_RE.test(desc)) return true;
 		const code = typeof a.code === 'string' ? a.code : '';
-		const compact = code.replace(/\s+/g, ' ').trim();
+		// Drop whole-line comments first: `// note` before `return "done";` must
+		// not hide the return from the constant-return matcher below.
+		const lines = code.split('\n').filter((line) => !line.trim().startsWith('//'));
+		const compact = lines.join('\n').replace(/\s+/g, ' ').trim();
 		if (!compact) return true;
-		if (/^return;?$/i.test(compact)) return true;
-		if (/^\/\//.test(compact)) return true;
+		if (/^return\s*;?$/i.test(compact)) return true;
+		if (CONST_RETURN_RE.test(compact)) return true;
 		return CONST_LOG_RE.test(compact);
 	};
 	// Returns a deny for a no-progress call, otherwise null.
@@ -255,9 +292,41 @@ function apply(ctx, config) {
 		return null;
 	};
 
+	// A name made of message markup cannot run. Deny it before dispatch so the
+	// model reads the real explanation instead of `unknown tool "acp tokens="`.
+	const bogusCheck = (exec) => {
+		if (!bogusName(exec && exec.name)) return null;
+		const now = Date.now();
+		const key = probeKey(exec);
+		let st = bogus.get(key);
+		const turn = currentTurn(exec);
+		if (!st) {
+			st = { count: 0, lastAt: 0, turn };
+			bogus.set(key, st);
+		}
+		if (st.turn !== turn) {
+			st.count = 0;
+			st.turn = turn;
+		}
+		if (now - st.lastAt > cfg.probeWindowMs) st.count = 0;
+		st.lastAt = now;
+		st.count += 1;
+		let reason =
+			'[loop-guard] `' + exec.name + '` is not a tool call: it is the opening of an ACP message tag - the ' +
+			'`<acp tokens="..." type="...">m00175</acp>` metadata that wraps a message in the transcript. ' +
+			'Those tags are read-only labels; they are never tools, and a tool call cannot deliver your reply. ' +
+			'Nothing ran. If you were finishing, write the answer as plain assistant text now: a turn ends with text, not with a tool call.';
+		if (st.count > 1) {
+			reason += ' This is bogus call #' + st.count + ' this turn. Do not copy the tag from earlier turns; write the final text now.';
+		}
+		return { kind: 'deny', reason };
+	};
+
 	ctx.on('tools/pre-execute', (exec, next) => {
 		try {
 			if (exec) {
+				const impossible = bogusCheck(exec);
+				if (impossible) return impossible;
 				const denied = probeCheck(exec);
 				if (denied) return denied;
 			}
@@ -339,6 +408,14 @@ function apply(ctx, config) {
 				}
 				if (!/execution deadline reached/.test(text)) return next();
 				return { kind: 'accept', content: [...blocks, { type: 'text', text: DEADLINE_HINT }] };
+			}
+			// A no-op that succeeded produces only the constant ("ok", "done");
+			// without a correction the transcript records it as a working step,
+			// and long sessions copy it at every turn end (1d1d41c5: 109 calls
+			// across 67 of 124 turns). Attach the correction even when the call
+			// is under the deny limit.
+			if (result && Array.isArray(result.content) && isNoop(argsOf(exec))) {
+				return { kind: 'accept', content: [...result.content, { type: 'text', text: NOOP_HINT }] };
 			}
 			if (held > cfg.slowProgramMs && result && Array.isArray(result.content)) {
 				return { kind: 'accept', content: [...result.content, { type: 'text', text: slowHint(Math.round(held / 1000)) }] };

@@ -234,6 +234,99 @@ test('a new turn resets the no-op counter', () => {
 });
 
 
+test('a constant return is a no-op: `return "done"` no longer resets the counter', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('return "done";', 'End')).kind, 'next');
+	assert.equal(c.pre(run('return "ok";', 'End')).kind, 'next');
+	const third = c.pre(run('return "final";', 'End'));
+	assert.equal(third.kind, 'deny');
+	assert.match(third.reason, /no-op run_code #3/);
+});
+
+test('constant-return variants are no-ops', () => {
+	const variants = ['return 1;', 'return true;', 'return null;', 'return undefined;',
+		'return `done`;', 'return "a\\"b";', 'return [];', 'return {};', 'return;'];
+	for (const code of variants) {
+		const c = makeCtx();
+		assert.equal(c.pre(run(code, 'End')).kind, 'next', code);
+	}
+});
+
+test('a comment line before a constant return does not hide it', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('// end of turn\nreturn "done";', 'End')).kind, 'next');
+	assert.equal(c.pre(run('// end\nreturn "ok";', 'End')).kind, 'next');
+	assert.match(c.pre(run('// last\nreturn "final";', 'End')).reason, /no-op run_code #3/);
+});
+
+test('returning a computed value or interpolating is not a no-op', () => {
+	const c = makeCtx();
+	const program = 'const r = await tools.read({ file_path: "D:\\\\x\\\\README.md" });\nreturn r.lines.length;';
+	for (let i = 0; i < 4; i++) assert.equal(c.pre(run(program, 'Read')).kind, 'next');
+	assert.equal(c.pre(run('return `x${1}`;', 'End')).kind, 'next');
+});
+
+
+test('an ACP tag emitted as a tool name is denied with the real reason', () => {
+	const c = makeCtx();
+	const out = c.pre({ name: 'acp tokens=', agent, arguments: {} });
+	assert.equal(out.kind, 'deny');
+	assert.match(out.reason, /ACP message tag/);
+	assert.match(out.reason, /plain assistant text/);
+});
+
+test('real tool names are not touched by the bogus-name guard', () => {
+	const c = makeCtx();
+	for (const n of ['acp_cache', 'mcp__github__create_pull_request', 'web_search', 'run_code']) {
+		assert.equal(c.pre({ name: n, agent, arguments: {} }).kind, 'next');
+	}
+});
+
+test('a repeated bogus name escalates inside one turn and resets on the next', () => {
+	const loop = { id: 'bogus-turn', phase: { kind: 'running', turn: 7 } };
+	const c = makeCtx();
+	const call = () => ({ name: 'acp tokens=', agent: loop, arguments: {} });
+	assert.equal(c.pre(call()).kind, 'deny');
+	const second = c.pre(call());
+	assert.match(second.reason, /bogus call #2/);
+	loop.phase = { kind: 'running', turn: 8 };
+	const reset = c.pre(call());
+	assert.equal(reset.kind, 'deny');
+	assert.doesNotMatch(reset.reason, /bogus call #2/);
+});
+
+
+test('a leading comment with real work is not counted as a no-op', () => {
+	const c = makeCtx();
+	const program = `// setup comment
+const r = await tools.read({ file_path: "D:\\\\x\\\\README.md" });
+console.log(r.lines.length);`;
+	for (let i = 0; i < 4; i++) assert.equal(c.pre(run(program, 'Read file')).kind, 'next');
+});
+
+test('a comment-only program is still a no-op', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('// waiting for the job')).kind, 'next');
+	assert.equal(c.pre(run('// still waiting')).kind, 'next');
+	assert.match(c.pre(run('// nothing else')).reason, /no-op run_code #3/);
+});
+
+test('a successful no-op carries the correction hint', () => {
+	const c = makeCtx();
+	const out = c.post(run('console.log("ok")', 'noop'), { content: [{ type: 'text', text: 'ok' }] });
+	assert.equal(out.kind, 'accept');
+	const text = out.content.map((b) => b.text || '').join('');
+	assert.match(text, /only printed a constant/);
+	assert.match(text, /plain assistant text/);
+});
+
+test('a successful work result is untouched by the no-op hint', () => {
+	const c = makeCtx();
+	const out = c.post(run(WORK, 'Commit'), { content: [{ type: 'text', text: 'done' }] });
+	assert.equal(out.kind, 'next');
+});
+
+
 test('a JS parse error gets the backtick hint exactly once', () => {
 	const c = makeCtx();
 	const code = `const r = await tools.pwsh({
