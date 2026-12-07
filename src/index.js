@@ -25,6 +25,12 @@
 //      logs, processes or the clock; or a direct no-wait job_output) inside
 //      120 s are denied: answer from the state already known and end the turn.
 //      A work call resets the counter, so normal long tasks are untouched.
+//      When the first probe of a streak reads a job that is STILL RUNNING, its
+//      result gets a reminder to end the turn and wait for the completion
+//      notice instead of polling. A probe that reads a FINISHED job is the
+//      result, not a poll: it is not counted and resets the streak. A bounded
+//      job_output({wait:true}) inside run_code is a wait, never a probe; when
+//      it finishes the job it clears the streak so the next read is allowed.
 //   5. Three consecutive no-op run_code calls (a constant console.log, an empty
 //      program, a bare/constant return, or description "No-op") are denied:
 //      write the answer in text. A work call resets both counters; a status
@@ -79,6 +85,18 @@ const WORK_RE = /writeFileSync|writeFile\s*\(|appendFileSync|Set-Content|Add-Con
 
 const PARSE_RE = /Expected ',', got 'ident'|Unexpected token|Invalid or unexpected token/i;
 
+// A bounded `job_output({ wait: true })` is a wait the wait rules own, not a
+// no-progress poll. Counting it as a status probe made the *next* call - the
+// one reading the result - the fourth probe and denied it (session 563bde31,
+// turn 22: step 13 waited 20 s and returned completed, step 14 was denied).
+const WAIT_JOB_RE = /job_output\s*\(\s*\{[^}]*\bwait\s*:\s*true/;
+// Job ids a probe reads. Used to tell "poll a running job" (no new
+// information, remind to end the turn) from "read a finished job" (the result
+// itself, never a no-progress probe).
+const JOB_ID_RE = /job_id\s*:\s*["']([^"']+)["']/g;
+
+const PROBE_HINT = '[loop-guard] that job is still running: polling it returns the same status, not the result. Stop polling and end this turn now - the job completion notice opens a new turn with the result. If there is other work, do that work now and read the job once after it has finished.';
+
 // A run_code that does nothing: description "No-op", an empty program, a
 // single constant console.log, or a bare/constant return. The last shape is the
 // turn-end ritual of long sessions (session 3d1cb045, 2026-12-03: 59
@@ -128,6 +146,11 @@ function apply(ctx, config) {
 	const noops = new Map();
 	const recoveries = new Map();
 	const bogus = new Map();
+	// exec -> job ids the probe read at pre-execute time (only while running).
+	const probeJobs = new WeakMap();
+	// exec -> job ids a bounded wait covered; post-execute clears the polling
+	// streak when that wait finished the job.
+	const waitJobs = new WeakMap();
 
 	const argsOf = (exec) => {
 		const a = exec && exec.arguments;
@@ -146,7 +169,7 @@ function apply(ctx, config) {
 		const key = probeKey(exec);
 		let st = probes.get(key);
 		if (!st) {
-			st = { count: 0, lastAt: 0, denied: 0, turn: currentTurn(exec) };
+			st = { count: 0, lastAt: 0, denied: 0, hinted: false, turn: currentTurn(exec) };
 			probes.set(key, st);
 		}
 		return st;
@@ -165,16 +188,19 @@ function apply(ctx, config) {
 		if (st.turn !== turn) {
 			st.count = 0;
 			st.denied = 0;
+			st.hinted = false;
 			st.turn = turn;
 		}
 		if (now - st.lastAt > cfg.probeWindowMs) {
 			st.count = 0;
 			st.denied = 0;
+			st.hinted = false;
 		}
 		st.lastAt = now;
 		if (!isProbe) {
 			st.count = 0;
 			st.denied = 0;
+			st.hinted = false;
 			return null;
 		}
 		st.count += 1;
@@ -262,14 +288,60 @@ function apply(ctx, config) {
 		if (CONST_RETURN_RE.test(compact)) return true;
 		return CONST_LOG_RE.test(compact);
 	};
+	// Distinct job ids a run_code program reads, in first-seen order.
+	const jobIdsOf = (code) => {
+		const ids = [];
+		JOB_ID_RE.lastIndex = 0;
+		let m;
+		while ((m = JOB_ID_RE.exec(code)) !== null) {
+			if (!ids.includes(m[1])) ids.push(m[1]);
+		}
+		return ids;
+	};
+	// Current job records for those ids; null when the jobs service or the
+	// lookup is unavailable (the caller then fails open and keeps counting).
+	const jobStatuses = (exec, ids) => {
+		const jobs = ctx.get('jobs');
+		if (!jobs) return null;
+		const out = [];
+		for (const id of ids) {
+			try {
+				out.push(jobs.get(id, exec.agent && exec.agent.id));
+			} catch {
+				return null;
+			}
+		}
+		return out;
+	};
 	// Returns a deny for a no-progress call, otherwise null.
 	const probeCheck = (exec) => {
 		const a = argsOf(exec);
 		if (exec.name === 'run_code') {
 			const code = typeof a.code === 'string' ? a.code : '';
 			if (!code || isNoop(a)) return noopBump(exec, true);
+			// A bounded wait is owned by the wait rules, not a no-progress poll.
+			if (WAIT_JOB_RE.test(code)) {
+				waitJobs.set(exec, jobIdsOf(code));
+				return null;
+			}
+			const ids = jobIdsOf(code);
+			let runningIds = [];
+			if (ids.length > 0) {
+				const got = jobStatuses(exec, ids);
+				// Unknown job ids fail open: leave the call counted as a probe.
+				if (got !== null && got.length === ids.length && got.every(Boolean)) {
+					// Reading a finished job is the result itself, never a poll: it
+					// also ends the polling streak, like a work call would.
+					if (got.every((job) => job.status !== 'running')) {
+						probeBump(exec, false);
+						return null;
+					}
+					runningIds = ids.filter((id, i) => got[i].status === 'running');
+				}
+			}
 			const probe = !WORK_RE.test(code) && STATUS_RE.test(code);
 			if (!probe) noopBump(exec, false); // real work resets the no-op count
+			if (probe && runningIds.length > 0) probeJobs.set(exec, runningIds);
 			return probeBump(exec, probe);
 		}
 		const direct = exec.parent === undefined || exec.parent === null;
@@ -408,6 +480,30 @@ function apply(ctx, config) {
 				}
 				if (!/execution deadline reached/.test(text)) return next();
 				return { kind: 'accept', content: [...blocks, { type: 'text', text: DEADLINE_HINT }] };
+			}
+			// A bounded wait that finished the job ends the polling streak: the
+			// next call reads the result, it is not a fourth no-progress probe.
+			const waited = waitJobs.get(exec);
+			waitJobs.delete(exec);
+			if (waited !== undefined && waited.length > 0) {
+				const got = jobStatuses(exec, waited);
+				if (got !== null && got.length === waited.length && got.every((job) => job && job.status !== 'running')) {
+					probeBump(exec, false);
+				}
+			}
+			// A probe that read a still-running job has nothing new to report.
+			// Remind once, on the first such probe of the streak, to end the turn
+			// and let the completion notice reopen it. Session 563bde31 polled a
+			// running job and the fourth call - the result read - was the one
+			// denied, because the bounded wait in between had been counted too.
+			const running = probeJobs.get(exec);
+			probeJobs.delete(exec);
+			if (running !== undefined && running.length > 0 && result && Array.isArray(result.content)) {
+				const st = probeAt(exec);
+				if (st.count === 1 && st.hinted !== true) {
+					st.hinted = true;
+					return { kind: 'accept', content: [...result.content, { type: 'text', text: PROBE_HINT }] };
+				}
 			}
 			// A no-op that succeeded produces only the constant ("ok", "done");
 			// without a correction the transcript records it as a working step,

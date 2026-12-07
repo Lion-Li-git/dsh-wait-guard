@@ -4,14 +4,19 @@ import { apply } from '../src/index.js';
 
 const jobs = { get: () => ({ status: 'running', startedAt: Date.now() }) };
 
-function makeCtx(config) {
+function makeCtx(config, jobTable) {
+	const jobService = jobTable === undefined
+		? jobs
+		: {
+			get: (id) => (Object.hasOwn(jobTable, id) ? { id, status: jobTable[id], startedAt: Date.now() } : undefined)
+		};
 	const handlers = new Map();
 	const ctx = {
 		on: (name, fn) => {
 			if (!handlers.has(name)) handlers.set(name, []);
 			handlers.get(name).push(fn);
 		},
-		get: (name) => (name === 'jobs' ? jobs : undefined)
+		get: (name) => (name === 'jobs' ? jobService : undefined)
 	};
 	apply(ctx, config);
 	const fire = (name, ...args) => {
@@ -67,6 +72,77 @@ test('a work call resets the probe counter', () => {
 	c.pre(run(STATUS));
 	assert.equal(c.pre(run(WORK)).kind, 'next');
 	assert.equal(c.pre(run(STATUS)).kind, 'next');
+});
+
+
+test('a bounded wait inside run_code is not a status probe', () => {
+	const c = makeCtx();
+	const poll = 'const a = await tools.job_output({ job_id: "j1" }); console.log(a.job.status);';
+	const wait = 'const a = await tools.job_output({ job_id: "j1", wait: true, timeout_ms: 20000 }); console.log(a.job.status);';
+	assert.equal(c.pre(run(poll)).kind, 'next');   // probe 1
+	assert.equal(c.pre(run(poll)).kind, 'next');   // probe 2
+	assert.equal(c.pre(run(wait)).kind, 'next');   // a wait, not counted
+	assert.equal(c.pre(run(poll)).kind, 'next');   // probe 3
+	const fourth = c.pre(run(poll));               // probe 4
+	assert.equal(fourth.kind, 'deny');
+	assert.match(fourth.reason, /status probe #4/);
+});
+
+test('a bounded wait that finishes the job clears the probe streak', () => {
+	const table = { j1: 'running' };
+	const c = makeCtx(undefined, table);
+	const poll = 'const a = await tools.job_output({ job_id: "j1" }); console.log(a.job.status);';
+	const wait = 'const a = await tools.job_output({ job_id: "j1", wait: true, timeout_ms: 20000 }); console.log(a.job.status);';
+	c.pre(run(poll));
+	c.pre(run(poll));
+	c.pre(run(poll));
+	const w = run(wait);
+	assert.equal(c.pre(w).kind, 'next');
+	table.j1 = 'completed';
+	c.post(w, { content: [{ type: 'text', text: 'completed' }] });
+	assert.equal(c.pre(run(poll)).kind, 'next'); // streak cleared: count 1, not deny
+});
+
+test('the first probe of a still-running job carries the end-turn reminder', () => {
+	const c = makeCtx(undefined, { j1: 'running' });
+	const code = 'const a = await tools.job_output({ job_id: "j1" }); console.log("J:", a.job.status);';
+	const exec = run(code, 'check job');
+	assert.equal(c.pre(exec).kind, 'next');
+	const out = c.post(exec, { content: [{ type: 'text', text: 'J: running' }] });
+	assert.equal(out.kind, 'accept');
+	const text = out.content.map((b) => b.text || '').join('');
+	assert.match(text, /still running/);
+	assert.match(text, /end this turn/);
+});
+
+test('the reminder is not repeated on the next probe of the same streak', () => {
+	const c = makeCtx(undefined, { j1: 'running' });
+	const code = 'const a = await tools.job_output({ job_id: "j1" }); console.log(a.job.status);';
+	const first = run(code, 'p');
+	c.pre(first);
+	assert.equal(c.post(first, { content: [{ type: 'text', text: 'running' }] }).kind, 'accept');
+	const second = run(code, 'p');
+	c.pre(second);
+	assert.equal(c.post(second, { content: [{ type: 'text', text: 'running' }] }).kind, 'next');
+});
+
+test('reading a finished job is not a no-progress probe and clears the streak', () => {
+	const c = makeCtx(undefined, { j1: 'running', j2: 'completed' });
+	const poll = (n) => `const a = await tools.job_output({ job_id: "j1" }); console.log(${n}, a.job.status);`;
+	const finished = 'const a = await tools.job_output({ job_id: "j2" }); console.log(a.job.status);';
+	assert.equal(c.pre(run(poll(1))).kind, 'next');
+	assert.equal(c.pre(run(poll(2))).kind, 'next');
+	assert.equal(c.pre(run(poll(3))).kind, 'next');
+	assert.equal(c.pre(run(finished)).kind, 'next'); // result read: not counted, resets
+	assert.equal(c.pre(run(poll(4))).kind, 'next');  // fresh streak
+});
+
+test('a log-only probe gets no end-turn reminder', () => {
+	const c = makeCtx(undefined, { j1: 'running' });
+	const code = 'const r = await tools.pwsh({ description: "tail", command: "Get-Content scratch/x.log -Tail 5" }); console.log(r.stdout.text);';
+	const exec = run(code, 'log');
+	assert.equal(c.pre(exec).kind, 'next');
+	assert.equal(c.post(exec, { content: [{ type: 'text', text: 'line' }] }).kind, 'next');
 });
 
 test('a plain read is not a status probe', () => {
