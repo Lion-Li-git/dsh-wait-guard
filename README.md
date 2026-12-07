@@ -92,6 +92,7 @@ npm test
 
 ## 版本
 
+- **0.3.6**（2026-12-07）：补 `repository` 元数据（`git+https://github.com/Lion-Li-git/dsh-wait-guard.git`）和 `homepage`。原因：awesome-dsh-plugin 的 npm 映射脚本 `scripts/probe-npm.mjs` 只在 registry 包的 `repository` 指回同一个 GitHub 仓库时才把条目记成 npm；此前 package.json 没有该字段，所以市场条目一直是 `npm: null`、`install` 走 `github:...`。发布本版后，CI 全量探测或对 `Lion-Li-git/dsh-wait-guard` 的定向刷新即可把条目切到 npm。
 - **0.3.5**（2026-12-07）：状态探针三处修正。实证：session 563bde31 的 turn 22，模型查 running job（step 11）、读日志（12）、有界等待 20 秒拿到 completed（13），随后读结果的调用（14）被当成「探针 #4」拒绝——因为第 13 步的 `job_output({wait:true})` 也被算成了探针。现在：(1) 有界等待不算探针；(2) 第一次读到仍在运行的 job 时，结果后追加「别再轮询、结束回合等完成通知」；(3) 读到已结束的 job 视为取结果，不计入并清零。turn 23 的 4 连查同样只会先收到提醒，不再等到第 4 次才杀。
 - **0.3.4**（2026-12-03）：把「只返回常量」的 `run_code` 计入 no-op。实证：session 3d1cb045（Epirus-Web）当天 117 个 turn 里出现 59 次 `return "done";` 和 14 种变体（`return "ok"` / `return 1;` / `return "report"` 等），描述基本都是 `End`，集中在 turn 尾；0.3.2/0.3.3 的 `/^return;?$/` 只认裸 `return`，于是这些调用被判成「真实工作」，还反过来把 no-op 计数清零，只有 DSH 自带的「重复相同调用」提醒（第 3 次完全相同才触发）能停下来。现在字面量返回（字符串/数字/布尔/null/undefined/空数组/空对象，可带注释行）与裸 `return` 同格处理。
 - **0.3.3**（2026-11-22）：新增假工具名拦截。实证：session 1d1d41c5 的 turn 60–124 里，模型在「Final.」时把 ACP 消息锚复制成工具调用（名字 `acp tokens=`，参数 `{}`），59 次，全部先报 `UNKNOWN_TOOL` 再在下一条恢复；0.3.2 只匹配已知工具名，完全看不到。现在 pre-execute 即拒绝并给出可执行解释；不 cancel turn。同版修正 no-op 误判（`^//` 会把以注释开头的真实程序算成空转）并给成功的空调用追加纠正提示。

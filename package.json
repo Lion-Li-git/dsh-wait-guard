@@ -1,7 +1,12 @@
 {
   "name": "dsh-wait-guard",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Bounded waiting and no-progress polling breaker for DeepSeek Harness: caps job_output wait budgets, refuses runaway foreground commands nested in run_code, explains run_code deadlines and parse errors, stops status-polling or no-op run_code loops after a few no-progress calls, reminds on the first poll of a still-running job to end the turn and wait for the completion notice, never counts a bounded wait or a finished-job read as a poll, counts constant-return turn-end calls (`return \"done\";`) as no-ops, denies tool calls whose name is ACP message markup, and hard-stops only a no-op loop that keeps ignoring the denial. Counters reset per turn. 让「等」「轮询」「空调用」都有刹车，但不误伤正常回合。",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lion-Li-git/dsh-wait-guard.git"
+  },
+  "homepage": "https://github.com/Lion-Li-git/dsh-wait-guard",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
