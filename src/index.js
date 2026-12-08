@@ -35,7 +35,11 @@
 //      program, a bare/constant return, or description "No-op") are denied:
 //      write the answer in text. A work call resets both counters; a status
 //      probe does not reset the no-op counter, so alternating the two cannot
-//      evade either one.
+//      evade either one. A no-op whose description names a finish ("Marker",
+//      "End", "Final", "Stop tool calls", ...) is denied on its FIRST attempt:
+//      once one of those survives, the session grows a marker convention and
+//      later turns copy it. The first no-op of a turn is also denied when the
+//      previous turn attempted a no-op/marker; one clean turn clears that flag.
 //   6. A call whose name cannot be a tool name (whitespace, quotes, angle
 //      brackets or `=`) is denied before it reaches the registry. In long
 //      sessions the model copies the ACP message anchor into the call slot:
@@ -104,6 +108,13 @@ const PROBE_HINT = '[loop-guard] that job is still running: polling it returns t
 // "End"), and 0.3.2 treated it as work because `/^return;?$/` only matched a
 // bare return.
 const NOOP_DESC_RE = /^\s*no[\s-]?op\s*$/i;
+// The model's own end-of-turn ritual: a description that names a finish and a
+// program that only prints/returns a constant (or nothing). Once the first one
+// survives it becomes a convention and later turns copy it (session 3d1cb045:
+// 0.45 -> 0.93 -> 1.95 marker calls per turn as the session grew, while two
+// comparable PTC sessions that never emitted one stayed at zero). The first
+// marker of a turn is therefore denied, not hinted.
+const MARKER_DESC_RE = /^(?:\s*(?:no[\s-]?op|marker|end|final|finish|stop|done|complete)\b|\bmarker\b|完成|收尾|结束)/i;
 const CONST_LOG_RE = /^console\.log\(\s*(["'`])(.*)\1\s*\)\s*;?$/;
 // `return "done";`, `return 1;`, `return true;`, `return `ok`;`, `return [];`.
 // A literal-only return statement does no work; the returned constant becomes
@@ -212,10 +223,23 @@ function apply(ctx, config) {
 		const key = probeKey(exec);
 		let st = noops.get(key);
 		if (!st) {
-			st = { count: 0, lastAt: 0, denied: 0, turn: currentTurn(exec) };
+			st = { count: 0, lastAt: 0, denied: 0, turn: currentTurn(exec), attempted: false, prevTurnNoop: false, conventionDenied: false };
 			noops.set(key, st);
 		}
 		return st;
+	};
+	// Roll the per-turn no-op state. `prevTurnNoop` is true only when the
+	// immediately previous turn attempted a no-op/marker; a gap of clean turns
+	// clears it, so the convention breaker cannot fire on stale history.
+	const rollNoop = (st, turn) => {
+		if (st.turn === turn) return;
+		st.prevTurnNoop = st.attempted === true && st.turn !== undefined && turn === st.turn + 1;
+		st.attempted = false;
+		st.conventionDenied = false;
+		st.count = 0;
+		st.denied = 0;
+		st.hinted = false;
+		st.turn = turn;
 	};
 	const noopDenyReason = (st) =>
 		'[loop-guard] no-op run_code #' + st.count + ': this program only prints a constant and does nothing. ' +
@@ -223,30 +247,57 @@ function apply(ctx, config) {
 		( st.denied >= 2
 			? 'This is denial #' + st.denied + ': every further no-op call this turn will be denied.'
 			: '别再发空调用，直接输出文本回答。' );
+	const markerDenyReason = (st) =>
+		'[loop-guard] this program does nothing: it only prints a constant, and there is no finish/marker call in this environment. ' +
+		'A tool call never ends the turn. If the task is done, write the final answer as assistant text now; do not use console.log("ok"), ' +
+		'return "done", an empty program or a "Marker" call to signal completion. ' +
+		( st.denied >= 2 ? 'Denial #' + st.denied + ': every further marker call this turn will be denied and this turn will be cancelled.' : '' );
+	const conventionDenyReason = () =>
+		'[loop-guard] the previous turn ended with a no-op/marker call, and this one does nothing either. ' +
+		'There is no marker protocol here: to finish a turn, write the assistant text and stop calling tools. Do not repeat this shape in later turns.';
 	const noopBump = (exec, isNoop) => {
 		const now = Date.now();
 		const st = noopAt(exec);
 		const turn = currentTurn(exec);
-		if (st.turn !== turn) {
-			st.count = 0;
-			st.denied = 0;
-			st.turn = turn;
-		}
+		rollNoop(st, turn);
 		if (now - st.lastAt > cfg.probeWindowMs) {
 			st.count = 0;
 			st.denied = 0;
+			st.hinted = false;
 		}
 		st.lastAt = now;
 		if (!isNoop) {
 			st.count = 0;
 			st.denied = 0;
+			st.hinted = false;
 			return null;
 		}
+		st.attempted = true;
 		st.count += 1;
 		if (st.count < cfg.noopLimit) return null;
 		st.denied += 1;
 		if (st.denied >= 2) hardStop(exec);
 		return { kind: 'deny', reason: noopDenyReason(st) };
+	};
+	// A no-op program that is ALSO described as a finish/marker is the model
+	// ending a turn through the tool channel. Deny the first one: letting it
+	// through once teaches the shape, and later turns copy it.
+	const noopCheck = (exec, a) => {
+		const st = noopAt(exec);
+		rollNoop(st, currentTurn(exec));
+		const desc = typeof a.description === 'string' ? a.description : '';
+		if (MARKER_DESC_RE.test(desc) && isNoop(a)) {
+			st.attempted = true;
+			st.denied += 1;
+			if (st.denied >= 2) hardStop(exec);
+			return { kind: 'deny', reason: markerDenyReason(st) };
+		}
+		if (st.prevTurnNoop && !st.conventionDenied) {
+			st.conventionDenied = true;
+			st.attempted = true;
+			return { kind: 'deny', reason: conventionDenyReason() };
+		}
+		return noopBump(exec, true);
 	};
 	const hardStop = (exec) => {
 		const agent = exec && exec.agent;
@@ -318,7 +369,7 @@ function apply(ctx, config) {
 		const a = argsOf(exec);
 		if (exec.name === 'run_code') {
 			const code = typeof a.code === 'string' ? a.code : '';
-			if (!code || isNoop(a)) return noopBump(exec, true);
+			if (!code || isNoop(a)) return noopCheck(exec, a);
 			// A bounded wait is owned by the wait rules, not a no-progress poll.
 			if (WAIT_JOB_RE.test(code)) {
 				waitJobs.set(exec, jobIdsOf(code));
