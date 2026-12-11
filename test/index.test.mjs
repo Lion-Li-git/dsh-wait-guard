@@ -186,8 +186,28 @@ test('nested pwsh timeout above the program deadline is still denied', () => {
 	assert.match(denied.reason, /foreground command asks for/);
 });
 
-test('three no-op run_code calls are denied, the fourth escalates', () => {
+test('a no-op is denied on its first attempt by default', () => {
 	const c = makeCtx();
+	const denied = c.pre(run('console.log("done")', 'cleanup'));
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /no-op run_code #1/);
+	assert.equal(c.pre(run('', 'cleanup')).kind, 'deny');
+});
+
+test('two no-ops in one turn cancel the turn by default', () => {
+	const seen = { cancel: 0, followup: 0 };
+	const hard = { id: 'hard-default', cancel: () => { seen.cancel++; }, followup: () => { seen.followup++; } };
+	const c = makeCtx();
+	const noop = (code) => ({ name: 'run_code', agent: hard, arguments: { code, description: 'cleanup' } });
+	assert.equal(c.pre(noop('console.log("one")')).kind, 'deny');
+	assert.equal(seen.cancel, 0);
+	assert.equal(c.pre(noop('console.log("two")')).kind, 'deny');
+	assert.equal(seen.cancel, 1);
+	assert.equal(seen.followup, 1);
+});
+
+test('three no-op run_code calls are denied, the fourth escalates (noopLimit 3)', () => {
+	const c = makeCtx({ noopLimit: 3 });
 	assert.equal(c.pre(run('console.log("done");', 'cleanup')).kind, 'next');
 	assert.equal(c.pre(run('console.log("final");', 'cleanup')).kind, 'next');
 	const third = c.pre(run('console.log("answer");', 'cleanup'));
@@ -199,14 +219,14 @@ test('three no-op run_code calls are denied, the fourth escalates', () => {
 });
 
 test('a constant console.log is a no-op even without the No-op description', () => {
-	const c = makeCtx();
+	const c = makeCtx({ noopLimit: 3 });
 	assert.equal(c.pre(run('console.log("ok")')).kind, 'next');
 	assert.equal(c.pre(run("console.log('ready')")).kind, 'next');
 	assert.equal(c.pre(run('console.log(`done`)')).kind, 'deny');
 });
 
-test('an empty program counts under the three-strike rule', () => {
-	const c = makeCtx();
+test('an empty program counts under the three-strike rule (noopLimit 3)', () => {
+	const c = makeCtx({ noopLimit: 3 });
 	assert.equal(c.pre(run('')).kind, 'next');
 	assert.equal(c.pre(run('   ')).kind, 'next');
 	assert.equal(c.pre(run('', 'cleanup')).kind, 'deny');
@@ -239,11 +259,9 @@ test('a second marker denial cancels the turn', () => {
 	assert.equal(seen.followup, 1);
 });
 
-test('a marker denial does not consume the three-strike budget', () => {
+test('a marker denial does not let a later neutral no-op through', () => {
 	const c = makeCtx();
 	assert.equal(c.pre(run('console.log("ok");', 'Marker')).kind, 'deny');
-	assert.equal(c.pre(run('console.log("ok");', 'cleanup')).kind, 'next');
-	assert.equal(c.pre(run('console.log("ok");', 'cleanup')).kind, 'next');
 	assert.equal(c.pre(run('console.log("ok");', 'cleanup')).kind, 'deny');
 });
 
@@ -251,17 +269,17 @@ test('the first no-op after a turn that attempted one is denied', () => {
 	const hard = { id: 'conv', phase: { kind: 'running', turn: 1 }, cancel() {}, followup() {} };
 	const c = makeCtx();
 	const noop = (desc) => ({ name: 'run_code', agent: hard, arguments: { code: 'console.log("ok")', description: desc } });
-	assert.equal(c.pre(noop('cleanup')).kind, 'next');
+	assert.equal(c.pre(noop('cleanup')).kind, 'deny'); // default: first no-op already denied
 	hard.phase = { kind: 'running', turn: 2 };
 	const denied = c.pre(noop('cleanup'));
 	assert.equal(denied.kind, 'deny');
 	assert.match(denied.reason, /previous turn/);
-	assert.equal(c.pre(noop('cleanup')).kind, 'next');
+	assert.equal(c.pre(noop('cleanup')).kind, 'deny');
 });
 
-test('a clean turn clears the no-op convention flag', () => {
+test('a clean turn clears the no-op convention flag (noopLimit 3)', () => {
 	const hard = { id: 'conv2', phase: { kind: 'running', turn: 1 }, cancel() {}, followup() {} };
-	const c = makeCtx();
+	const c = makeCtx({ noopLimit: 3 });
 	const noop = () => ({ name: 'run_code', agent: hard, arguments: { code: 'console.log("ok")' } });
 	const work = () => ({ name: 'run_code', agent: hard, arguments: { code: 'const r = await tools.pwsh({ description: "Write and commit", command: "git commit -m x" }); console.log(r.stdout.text);' } });
 	assert.equal(c.pre(noop()).kind, 'next');
@@ -271,16 +289,16 @@ test('a clean turn clears the no-op convention flag', () => {
 	assert.equal(c.pre(noop()).kind, 'next');
 });
 
-test('a work call resets the no-op counter', () => {
-	const c = makeCtx();
+test('a work call resets the no-op counter (noopLimit 3)', () => {
+	const c = makeCtx({ noopLimit: 3 });
 	c.pre(run('console.log("done")'));
 	c.pre(run('console.log("done")'));
 	assert.equal(c.pre(run(WORK)).kind, 'next');
 	assert.equal(c.pre(run('console.log("done")')).kind, 'next');
 });
 
-test('a status probe between no-ops does not reset the no-op counter', () => {
-	const c = makeCtx();
+test('a status probe between no-ops does not reset the no-op counter (noopLimit 3)', () => {
+	const c = makeCtx({ noopLimit: 3 });
 	assert.equal(c.pre(run('console.log("done")')).kind, 'next');
 	assert.equal(c.pre(run(STATUS)).kind, 'next');
 	assert.equal(c.pre(run('console.log("done")')).kind, 'next');
@@ -294,7 +312,7 @@ test('the second no-op denial cancels the turn and queues one text-only followup
 		cancel: (cause, opts) => { seen.cancel++; seen.cause = cause; seen.opts = opts; },
 		followup: (message) => { seen.followup++; seen.message = message; }
 	};
-	const c = makeCtx();
+	const c = makeCtx({ noopLimit: 3 });
 	const noop = (code) => ({ name: 'run_code', agent: hard, arguments: { code, description: 'cleanup' } });
 	assert.equal(c.pre(noop('console.log("one")')).kind, 'next');
 	assert.equal(c.pre(noop('console.log("two")')).kind, 'next');
@@ -358,7 +376,7 @@ test('a new turn resets the no-op counter but the convention breaker still fires
 		cancel: () => { seen.cancel++; },
 		followup: () => { seen.followup++; }
 	};
-	const c = makeCtx();
+	const c = makeCtx({ noopLimit: 3 });
 	const noop = (code) => ({ name: 'run_code', agent: hard, arguments: { code, description: 'cleanup' } });
 	c.pre(noop('console.log("one")'));
 	c.pre(noop('console.log("two")'));
@@ -372,8 +390,8 @@ test('a new turn resets the no-op counter but the convention breaker still fires
 });
 
 
-test('a constant return is a no-op: `return "done"` no longer resets the counter', () => {
-	const c = makeCtx();
+test('a constant return is a no-op: `return "done"` no longer resets the counter (noopLimit 3)', () => {
+	const c = makeCtx({ noopLimit: 3 });
 	assert.equal(c.pre(run('return "done";', 'cleanup')).kind, 'next');
 	assert.equal(c.pre(run('return "ok";', 'cleanup')).kind, 'next');
 	const third = c.pre(run('return "final";', 'cleanup'));
@@ -386,12 +404,12 @@ test('constant-return variants are no-ops', () => {
 		'return `done`;', 'return "a\\"b";', 'return [];', 'return {};', 'return;'];
 	for (const code of variants) {
 		const c = makeCtx();
-		assert.equal(c.pre(run(code, 'cleanup')).kind, 'next', code);
+		assert.equal(c.pre(run(code, 'cleanup')).kind, 'deny', code);
 	}
 });
 
-test('a comment line before a constant return does not hide it', () => {
-	const c = makeCtx();
+test('a comment line before a constant return does not hide it (noopLimit 3)', () => {
+	const c = makeCtx({ noopLimit: 3 });
 	assert.equal(c.pre(run('// end of turn\nreturn "done";', 'cleanup')).kind, 'next');
 	assert.equal(c.pre(run('// end\nreturn "ok";', 'cleanup')).kind, 'next');
 	assert.match(c.pre(run('// last\nreturn "final";', 'cleanup')).reason, /no-op run_code #3/);
@@ -415,9 +433,11 @@ test('an ACP tag emitted as a tool name is denied with the real reason', () => {
 
 test('real tool names are not touched by the bogus-name guard', () => {
 	const c = makeCtx();
-	for (const n of ['acp_cache', 'mcp__github__create_pull_request', 'web_search', 'run_code']) {
+	for (const n of ['acp_cache', 'mcp__github__create_pull_request', 'web_search']) {
 		assert.equal(c.pre({ name: n, agent, arguments: {} }).kind, 'next');
 	}
+	const work = run('const r = await tools.pwsh({ description: "Read", command: "Get-Content README.md -Tail 5" }); console.log(r.stdout.text);', 'Read');
+	assert.equal(c.pre(work).kind, 'next');
 });
 
 test('a repeated bogus name escalates inside one turn and resets on the next', () => {
@@ -444,9 +464,8 @@ console.log(r.lines.length);`;
 
 test('a comment-only program is still a no-op', () => {
 	const c = makeCtx();
-	assert.equal(c.pre(run('// waiting for the job')).kind, 'next');
-	assert.equal(c.pre(run('// still waiting')).kind, 'next');
-	assert.match(c.pre(run('// nothing else')).reason, /no-op run_code #3/);
+	assert.match(c.pre(run('// waiting for the job')).reason, /no-op run_code #1/);
+	assert.match(c.pre(run('// still waiting')).reason, /denial #2/);
 });
 
 test('a successful no-op carries the correction hint', () => {

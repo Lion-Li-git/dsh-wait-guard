@@ -20,7 +20,7 @@ dsh plugin --profile <profile> add github:Lion-Li-git/dsh-wait-guard
 2. **嵌套在 `run_code` 里的前台 `pwsh`**：如果它的 `timeoutMs` 超过 `run_code` 的程序截止时间（默认 120000ms），直接拒绝——那条命令会在截止点被连带中止，等也白等。
 3. **`run_code` 的耗时反馈**：程序在前台占用超过 45 秒，或撞到 `execution deadline reached`，结果后追加一段说明：那是程序自己的预算（可调），不是任务上限；长活应该 `run_in_background` 然后结束回合。
 4. **状态轮询熔断**：同一 agent 在 120 秒内连续 4 次「只查状态」就 `deny`——`run_code` / 直接 `pwsh` 的命令体只读 job 状态、日志尾巴、进程列表、时钟，且不含写操作；直接的无 wait `job_output` 也算。**第一次探针如果读到「仍在运行」的 job，结果后立刻追加提醒**：别再轮询、直接结束本轮，等 job 完成通知开下一轮；若探针读到的是**已结束**的 job（job id 能查到且状态不是 running），那是取结果、不是轮询，不计入也不拒绝，并把计数清零；`run_code` 里带 `job_output({ wait: true })` 的有界等待由等待规则负责，不算探针；如果这次等待结束时 job 已完成，还会把轮询计数清零，下一条就是取结果。拒绝理由要求「用已知状态直接回答、说明 job 仍在跑、结束 turn」，第 2 次拒绝升级为「后续每次探针都会被拒」。任何写操作/工作型命令（`git add`、`npm run`、`node tools/`、`write`/`edit`、`Start-Process` 等）把计数清零；超过 120 秒或进入新 turn 自动清零。**只拒绝，不 cancel turn。**
-5. **no-op run_code 熔断**：同一 agent 在 120 秒内连续 3 次「什么也不做」就 `deny`——`run_code` 的 `description` 是 `No-op`、程序是空的/只有 `return`/只有常量 `return "done"`/只有注释/只有 `console.log("常数")`。拒绝理由要求「不要再调工具，直接把最终回答写进 assistant 文本」。工作调用重置计数；状态探针**不**重置它，所以「空调用 / 查状态」交替也逃不掉。进入新 turn 清零。**0.3.7 起加两条**：(a) 程序是空/常量、且 `description` 像收尾标记（`Marker` / `End` / `Final` / `Finish` / `Stop` / `Done` / `No-op` / 完成 / 收尾 / 结束）的调用，**第一次就 deny**——实证 session 3d1cb045 里让一次放行后，这个「marker」约定会进转录并在后续 turn 被复制（noop/turn 从 0.45 涨到 1.95），而两个全程没出现过的 PTC 会话一直是 0；(b) **上一 turn 如果尝试过空调用/marker，本 turn 的第一个空调用也直接 deny**（理由明说「没有 marker 协议，结束请写文本」），一个干净 turn 后自动解除。另外，**成功的**空调用结果后仍会追加纠正提示。
+5. **no-op run_code 熔断**：程序是空的/只有注释/只有裸 `return`/只有常量 `return "done"`/只有 `console.log("常数")`，或 `description` 是 `No-op` 的调用，一律视为「什么也不做」。**0.3.8 起默认 `noopLimit = 1`：第一次就 `deny`**，理由要求「不要再调工具，直接把最终回答写进 assistant 文本」。收尾型 description（`Marker` / `End` / `Final` / `Finish` / `Stop` / `Done` / `No-op` / 完成 / 收尾 / 结束）会得到更明确的一句「这里没有 finish/marker 调用」；上一 turn 尝试过空调用/marker 时，本 turn 首个空调用用「previous turn」理由拒绝。`noopLimit` 仍可配置：设为 N 时前 N-1 次放行并附纠正提示，第 N 次拒绝，第 N+1 次 `cancel` 当前 turn。实证（2026-12-11 会话）：42 个 turn 里 45 次空调用，模型把 marker 改叫 `占位` / `等待 CI 通知` 绕过了按 description 的规则；0.3.8 改为只看程序本身。
 6. **JS 解析错误提示**：`run_code` 报 `Expected ',', got 'ident'` / `Unexpected token` / `Invalid or unexpected token` 时，追加「模板字符串反引号」提示，并报出程序里的反引号个数。PowerShell 的 `` `t `` / `` `n ``、Markdown 里的反引号都会提前结束 JS 模板。
 7. **no-op 连续无视拒绝时强制中止 + 自动恢复**：no-op 循环第 2 次被拒后，插件会 `cancel` 当前 turn（不是只回一条错误），并 `followup` 一条 user 角色的「只输出文字、直接回答」消息，让模型在新 turn 里收尾。每 120 秒最多自动恢复一次；恢复后如果又空转，只中止、不再自动 followup，避免恢复本身变成循环。状态探针不走这条路径。
 8. **假工具名拦截**：任何不可能成为工具名的调用（名字含空白、引号、尖括号或 `=`，或名字就是 `acp`）在 `pre-execute` 就被拒绝。长会话里模型会把 ACP 消息锚 `<acp tokens="2.1K" type="tool:bash">m00175</acp>` 复制进调用槽，变成工具名 `acp tokens=`；拒绝理由说明这是消息元数据而不是工具、要求用纯文本收尾。同一 turn 连续出现时只升级措辞，**不** cancel turn——模型下一条通常就恢复。真实工具名（含 `acp_cache`、`mcp__x__y`）不受影响。
@@ -69,7 +69,7 @@ no-op 循环是第三层（session af4c3351，11-13）：
     programDeadlineMs: 120000 # run_code 的默认程序截止时间
     probeLimit: 4            # 连续第几次状态探针开始拒绝
     probeWindowMs: 120000    # 探针/空调用计数窗口；超过就清零
-    noopLimit: 3             # 连续第几次 no-op run_code 开始拒绝
+    noopLimit: 1             # 第几次 no-op run_code 开始拒绝（默认 1：第一次就拒）
 ```
 
 ## 行为与副作用
@@ -77,9 +77,9 @@ no-op 循环是第三层（session af4c3351，11-13）：
 - **失败即放行**：查不到 jobs 服务、工具名不匹配、参数畸形，一律 `next()`，绝不误伤。
 - **拒绝会让当前 `run_code` 程序中止**（未 catch 的 `ToolCallError`）——这是刻意的停止信号，已经完成的副作用不回滚。
 - **状态探针是启发式**：用 `node -e` 读日志之类的方式不会被识别；它拦的是最常见的 `job_output` / 日志 tail / 进程检查。0.3.5 起，第一次读到 running job 会先提醒结束回合；读到已结束的 job（能从代码里的 `job_id` 查到且不是 running）不算轮询、直接放行并清零；`job_output({ wait: true })` 不计探针。
-- **no-op 也是启发式**：空程序、`description: "No-op"`、只有注释、单条 `console.log("常数")`、只有裸 `return` 或只返回一个常量（`return "done";` / `return 1;` / `return true;`）会被计数；以注释开头但后面有真实语句的程序**不算**（0.3.3 修正：旧版 `^//` 会把这类真实程序误判成空转），`return r.lines.length` 这类有计算的返回不算，模板里带 `${...}` 的返回也不算。普通描述的空调用第一次、第二次放行，第 3 次拒绝；**收尾型描述**（`Marker` / `End` / `Final` / `Finish` / `Stop` / `Done` / `No-op` / 完成 / 收尾 / 结束）的空调用**第一次就拒绝**；上一 turn 尝试过空调用时，本 turn 第一个空调用也拒绝。放行的空调用结果后仍追加纠正提示。
+- **no-op 也是启发式**：空程序、`description: "No-op"`、只有注释、单条 `console.log("常数")`、只有裸 `return` 或只返回一个常量（`return "done";` / `return 1;` / `return true;`）会被计数；以注释开头但后面有真实语句的程序**不算**（0.3.3 修正：旧版 `^//` 会把这类真实程序误判成空转），`return r.lines.length` 这类有计算的返回不算，模板里带 `${...}` 的返回也不算。**默认 `noopLimit = 1`：第一次就拒绝**（不看 description）；收尾型描述会得到更明确的理由；上一 turn 尝试过空调用时用「previous turn」理由。把 `noopLimit` 调到 N 则前 N-1 次放行并附纠正提示。
 - **强制中止只用于 no-op/marker 循环**：同一 turn 内第 2 次 no-op 或第 2 次 marker 拒绝会 `cancel` 当前 turn（`keepInbox`，保留用户中途消息），并 `followup` 一条 text-only 消息；120 秒内只自动恢复一次。状态探针只 `deny`，不会 cancel turn，也不会插恢复消息。
-- **计数按 turn 重置**：新 turn 的第一条状态探针/空调用从 0 开始，不会继承上一 turn 的计数，避免把正常的新任务当成上一轮的循环；但「上一 turn 有过空调用」这一位会保留到下一个 turn 的第一个空调用，用来打断 marker 约定，干净 turn 后清除。
+- **计数按 turn 重置**：新 turn 的第一条状态探针/空调用从 0 开始，不会继承上一 turn 的计数，避免把正常的新任务当成上一轮的循环；但「上一 turn 有过空调用」这一位会保留到下一个 turn 的第一个空调用，用来打断 marker 约定，干净 turn 后清除（仅在 `noopLimit > 1` 时才有可放行的空调用，默认 limit 1 下空调用一律拒绝）。
 - 只影响模型发起的调用；人手动跑的终端/命令不受影响。
 
 ## 测试
@@ -88,10 +88,11 @@ no-op 循环是第三层（session af4c3351，11-13）：
 npm test
 ```
 
-`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、no-op 第 3 次拒绝与升级、收尾型描述（Marker/End/Final/Finish/Stop/Done/No-op）首次即拒、第 2 次 marker 拒绝后 cancel/followup、marker 拒绝不占三次预算、上一 turn 有空调用时本 turn 首个空调用拒绝、干净 turn 解除该标记、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、no-op 第 2 次拒绝后的 cancel/followup、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效。
+`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、**默认 no-op 第一次即拒**、同一 turn 两次 no-op 即 cancel/followup、`noopLimit=3` 下的三次预算与升级、收尾型描述（Marker/End/Final/Finish/Stop/Done/No-op）首次即拒、第 2 次 marker 拒绝后 cancel、marker 拒绝后中性空调用仍拒、上一 turn 有空调用时本 turn 首个空调用拒绝、`noopLimit=3` 下干净 turn 解除约定、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效。
 
 ## 版本
 
+- **0.3.8**（2026-12-11）：默认 `noopLimit = 1`。实证 session 66447e18：206 个 turn、45 次空调用，0.3.7 拒了 36 次（12 次 marker、23 次跨 turn、1 次其他），但模型把 marker 改叫 `占位`（31 次里 8 次放行）和 `等待 CI 通知`（1 次放行），还有 marker 被拒后同一 turn 再发中性空调用被放行。按 description 匹配永远慢一步；现在任何纯空调用第一次就拒，description 只用来选更明确的拒绝理由。`noopLimit` 仍可配置。
 - **0.3.7**（2026-12-08）：noop 源头治理。分析四个有 noop 的长会话（f2f41eee / 3d1cb045 / 1d1d41c5 / 7715716a）：noop 是模型把「结束回合」表达成了 run_code 的常量返回或 `console.log`（description 直接写 `Marker` / `End` / `Noop`），第一次放行后这个「marker 约定」会进转录并在后续 turn 复制——3d1cb045 的 noop/turn 从 0.45 涨到 0.93 再涨到 1.95，而两个从没出现过的长 PTC 会话（2b7cc70b / bab5fa05）全程为 0。现在：(1) 收尾型 description 的 no-op **第一次就 deny**；(2) 上一 turn 尝试过空调用/marker，本 turn 第一个空调用也直接 deny，一个干净 turn 自动解除。0.3.5 的首次 running-job 提醒、0.3.4 的 no-op 纠正保持不变。
 - **0.3.6**（2026-12-07）：补 `repository` 元数据（`git+https://github.com/Lion-Li-git/dsh-wait-guard.git`）和 `homepage`。原因：awesome-dsh-plugin 的 npm 映射脚本 `scripts/probe-npm.mjs` 只在 registry 包的 `repository` 指回同一个 GitHub 仓库时才把条目记成 npm；此前 package.json 没有该字段，所以市场条目一直是 `npm: null`、`install` 走 `github:...`。发布本版后，CI 全量探测或对 `Lion-Li-git/dsh-wait-guard` 的定向刷新即可把条目切到 npm。
 - **0.3.5**（2026-12-07）：状态探针三处修正。实证：session 563bde31 的 turn 22，模型查 running job（step 11）、读日志（12）、有界等待 20 秒拿到 completed（13），随后读结果的调用（14）被当成「探针 #4」拒绝——因为第 13 步的 `job_output({wait:true})` 也被算成了探针。现在：(1) 有界等待不算探针；(2) 第一次读到仍在运行的 job 时，结果后追加「别再轮询、结束回合等完成通知」；(3) 读到已结束的 job 视为取结果，不计入并清零。turn 23 的 4 连查同样只会先收到提醒，不再等到第 4 次才杀。
@@ -110,3 +111,4 @@ DSH `>=0.2.0`，cordis `>=4`，Node `>=22.19`。无运行时依赖，纯 ESM。
 ## License
 
 MIT
+

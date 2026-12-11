@@ -31,15 +31,14 @@
 //      result, not a poll: it is not counted and resets the streak. A bounded
 //      job_output({wait:true}) inside run_code is a wait, never a probe; when
 //      it finishes the job it clears the streak so the next read is allowed.
-//   5. Three consecutive no-op run_code calls (a constant console.log, an empty
-//      program, a bare/constant return, or description "No-op") are denied:
-//      write the answer in text. A work call resets both counters; a status
-//      probe does not reset the no-op counter, so alternating the two cannot
-//      evade either one. A no-op whose description names a finish ("Marker",
-//      "End", "Final", "Stop tool calls", ...) is denied on its FIRST attempt:
-//      once one of those survives, the session grows a marker convention and
-//      later turns copy it. The first no-op of a turn is also denied when the
-//      previous turn attempted a no-op/marker; one clean turn clears that flag.
+//   5. A no-op run_code call (a constant console.log, an empty program, a bare
+//      or constant return, or description "No-op") is denied on its FIRST
+//      attempt by default (noopLimit 1): a program that only prints/returns a
+//      constant does nothing, and the description is not a reliable signal -
+//      sessions rename the marker (Marker -> End -> Noop -> 占位). Marker
+//      descriptions get a clearer reason; the cross-turn convention flag gives
+//      the "previous turn" reason. Raising noopLimit restores the old
+//      leniency: the first N-1 calls pass with a correction hint.
 //   6. A call whose name cannot be a tool name (whitespace, quotes, angle
 //      brackets or `=`) is denied before it reaches the registry. In long
 //      sessions the model copies the ACP message anchor into the call slot:
@@ -70,7 +69,7 @@ const DEFAULTS = Object.freeze({
 	programDeadlineMs: 120000,
 	probeLimit: 4,
 	probeWindowMs: 120000,
-	noopLimit: 3
+	noopLimit: 1
 });
 
 const DEADLINE_HINT = '[wait-guard] execution deadline reached is run_code own program budget, not a limit on the task or on the command. The nested call was aborted at that deadline; whatever the command already did stays done. For anything that may outlive the program, do not nest it: call pwsh with run_in_background: true, then end the turn - the completion notice opens the next one.';
@@ -575,3 +574,4 @@ function apply(ctx, config) {
 }
 
 export { apply, inject, name };
+
