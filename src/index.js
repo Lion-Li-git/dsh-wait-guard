@@ -27,18 +27,24 @@
 //      A work call resets the counter, so normal long tasks are untouched.
 //      When the first probe of a streak reads a job that is STILL RUNNING, its
 //      result gets a reminder to end the turn and wait for the completion
-//      notice instead of polling. A probe that reads a FINISHED job is the
-//      result, not a poll: it is not counted and resets the streak. A bounded
-//      job_output({wait:true}) inside run_code is a wait, never a probe; when
-//      it finishes the job it clears the streak so the next read is allowed.
+//      notice instead of polling. Starting a background job (pwsh
+//      run_in_background, or run_code that starts one) gets the same reminder
+//      at that moment: end with a one-line status as text, do not park with a
+//      placeholder - the completion notice reopens the turn. A probe that reads
+//      a FINISHED job is the result, not a poll: it is not counted and resets
+//      the streak. A bounded job_output({wait:true}) inside run_code is a wait,
+//      never a probe; when it finishes the job it clears the streak so the next
+//      read is allowed.
 //   5. A no-op run_code call (a constant console.log, an empty program, a bare
 //      or constant return, or description "No-op") is denied on its FIRST
 //      attempt by default (noopLimit 1): a program that only prints/returns a
 //      constant does nothing, and the description is not a reliable signal -
 //      sessions rename the marker (Marker -> End -> Noop -> 占位). Marker
 //      descriptions get a clearer reason; the cross-turn convention flag gives
-//      the "previous turn" reason. Raising noopLimit restores the old
-//      leniency: the first N-1 calls pass with a correction hint.
+//      the "previous turn" reason. A no-op that is the first call of a turn is
+//      told the turn just started, and one after a job start is pointed at the
+//      running job. Raising noopLimit restores the old leniency: the first N-1
+//      calls pass with a correction hint.
 //   6. A call whose name cannot be a tool name (whitespace, quotes, angle
 //      brackets or `=`) is denied before it reaches the registry. In long
 //      sessions the model copies the ACP message anchor into the call slot:
@@ -98,7 +104,15 @@ const WAIT_JOB_RE = /job_output\s*\(\s*\{[^}]*\bwait\s*:\s*true/;
 // itself, never a no-progress probe).
 const JOB_ID_RE = /job_id\s*:\s*["']([^"']+)["']/g;
 
-const PROBE_HINT = '[loop-guard] that job is still running: polling it returns the same status, not the result. Stop polling and end this turn now - the job completion notice opens a new turn with the result. If there is other work, do that work now and read the job once after it has finished.';
+const PROBE_HINT = '[loop-guard] that job is still running: polling it returns the same status, not the result. Stop polling and end this turn now by writing a one-line status as assistant text - a tool call does not end the turn. The job completion notice opens a new turn with the result. If there is other work, do that work now and read the job once after it has finished.';
+
+// Starting a background job is the other moment the model wants to "park"
+// the turn: it writes a placeholder, a Stop marker or polls, because it has
+// nothing else to do until the job finishes. Tell it, at the moment the job
+// starts, that ending the turn means text - the completion notice reopens it.
+const JOB_START_HINT = '[loop-guard] a background job is now running. If nothing else can be done until it finishes, end this turn with a one-line status as assistant text - the completion notice opens the next turn. Do not call run_code, job_output or a placeholder to wait: a tool call does not end the turn, and polling or a no-op call will be denied.';
+const JOB_START_RE = /run_in_background\s*:\s*(?:true|!0|1)\b/;
+const JOB_START_RESULT_RE = /"jobId"|"kind"\s*:\s*"background"|background job|jobId/;
 
 // A run_code that does nothing: description "No-op", an empty program, a
 // single constant console.log, or a bare/constant return. The last shape is the
@@ -161,6 +175,47 @@ function apply(ctx, config) {
 	// exec -> job ids a bounded wait covered; post-execute clears the polling
 	// streak when that wait finished the job.
 	const waitJobs = new WeakMap();
+	// Per-agent turn bookkeeping for the job-start and turn-start reminders.
+	const callState = new Map();
+	const jobHintAt = new Map();
+	const jobStartedAt = new Map();
+
+	const agentKey = (exec) => {
+		const agent = exec && exec.agent;
+		return agent && typeof agent.id === 'string' ? agent.id : null;
+	};
+	const noteCall = (exec) => {
+		const key = agentKey(exec);
+		if (!key) return;
+		const turn = currentTurn(exec);
+		let st = callState.get(key);
+		if (!st || st.turn !== turn) {
+			st = { turn, n: 0 };
+			callState.set(key, st);
+		}
+		st.n += 1;
+	};
+	const isFirstCall = (exec) => {
+		const key = agentKey(exec);
+		if (!key) return false;
+		const st = callState.get(key);
+		return !!st && st.n === 1;
+	};
+	const hintForJobStart = (exec) => {
+		const key = agentKey(exec);
+		if (!key) return true;
+		const turn = currentTurn(exec);
+		jobStartedAt.set(key, turn);
+		const prev = jobHintAt.get(key);
+		if (prev !== undefined && prev === turn) return false;
+		jobHintAt.set(key, turn);
+		return true;
+	};
+	const jobStartedThisTurn = (exec) => {
+		const key = agentKey(exec);
+		if (!key) return false;
+		return jobStartedAt.get(key) === currentTurn(exec);
+	};
 
 	const argsOf = (exec) => {
 		const a = exec && exec.arguments;
@@ -187,7 +242,7 @@ function apply(ctx, config) {
 	const probeDenyReason = (st) =>
 		'[loop-guard] status probe #' + st.count + ' with no new information (job/log/process only). ' +
 		'Do not keep polling: answer the user now from the latest state you already have, say the job is still running, and end the turn. ' +
-		'If you must wait, end the turn - the completion notice opens the next one. Do not issue another status command this turn. ' +
+		'If you must wait, end the turn by writing a one-line status as assistant text - a tool call does not end it, and the completion notice opens the next one. Do not issue another status command this turn. ' +
 		( st.denied >= 2
 			? 'This is denial #' + st.denied + ': every further status probe this turn will be denied. Stop and answer in text.'
 			: '不要继续查，直接用已知状态回答并结束本轮。' );
@@ -281,6 +336,16 @@ function apply(ctx, config) {
 	// A no-op program that is ALSO described as a finish/marker is the model
 	// ending a turn through the tool channel. Deny the first one: letting it
 	// through once teaches the shape, and later turns copy it.
+	const turnContext = (exec) => {
+		const parts = [];
+		if (isFirstCall(exec)) {
+			parts.push('This is the first call of the turn: answer the user or do the work first; do not open a turn with a placeholder.');
+		}
+		if (jobStartedThisTurn(exec)) {
+			parts.push('A background job started this turn: end it with a one-line status as assistant text - the completion notice opens the next turn.');
+		}
+		return parts.length ? ' ' + parts.join(' ') : '';
+	};
 	const noopCheck = (exec, a) => {
 		const st = noopAt(exec);
 		rollNoop(st, currentTurn(exec));
@@ -289,14 +354,16 @@ function apply(ctx, config) {
 			st.attempted = true;
 			st.denied += 1;
 			if (st.denied >= 2) hardStop(exec);
-			return { kind: 'deny', reason: markerDenyReason(st) };
+			return { kind: 'deny', reason: markerDenyReason(st) + turnContext(exec) };
 		}
 		if (st.prevTurnNoop && !st.conventionDenied) {
 			st.conventionDenied = true;
 			st.attempted = true;
-			return { kind: 'deny', reason: conventionDenyReason() };
+			return { kind: 'deny', reason: conventionDenyReason() + turnContext(exec) };
 		}
-		return noopBump(exec, true);
+		const bumped = noopBump(exec, true);
+		if (bumped && bumped.kind === 'deny') bumped.reason += turnContext(exec);
+		return bumped;
 	};
 	const hardStop = (exec) => {
 		const agent = exec && exec.agent;
@@ -447,6 +514,7 @@ function apply(ctx, config) {
 	ctx.on('tools/pre-execute', (exec, next) => {
 		try {
 			if (exec) {
+				noteCall(exec);
 				const impossible = bogusCheck(exec);
 				if (impossible) return impossible;
 				const denied = probeCheck(exec);
@@ -518,6 +586,15 @@ function apply(ctx, config) {
 				}
 				return next();
 			}
+			// A direct pwsh that starts a background job: tell the model right
+			// here that ending the turn is text, not a placeholder call.
+			if (exec.name === 'pwsh') {
+				const a = argsOf(exec);
+				if (a.run_in_background === true && result && result.isError !== true && Array.isArray(result.content) && hintForJobStart(exec)) {
+					return { kind: 'accept', content: [...result.content, { type: 'text', text: JOB_START_HINT }] };
+				}
+				return next();
+			}
 			if (exec.name !== 'run_code') return next();
 			const began = started.get(exec);
 			if (began !== undefined) started.delete(exec);
@@ -553,6 +630,15 @@ function apply(ctx, config) {
 				if (st.count === 1 && st.hinted !== true) {
 					st.hinted = true;
 					return { kind: 'accept', content: [...result.content, { type: 'text', text: PROBE_HINT }] };
+				}
+			}
+			// A run_code that started a background job: same moment, same
+			// reminder - end with text, do not park with a placeholder.
+			const codeText = typeof argsOf(exec).code === 'string' ? argsOf(exec).code : '';
+			if (result && Array.isArray(result.content) && JOB_START_RE.test(codeText)) {
+				const out = result.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('');
+				if (JOB_START_RESULT_RE.test(out) && hintForJobStart(exec)) {
+					return { kind: 'accept', content: [...result.content, { type: 'text', text: JOB_START_HINT }] };
 				}
 			}
 			// A no-op that succeeded produces only the constant ("ok", "done");

@@ -517,3 +517,47 @@ test('other errors are untouched', () => {
 	const out = c.post(run(STATUS), { isError: true, content: [{ type: 'text', text: 'tool call aborted' }] });
 	assert.equal(out.kind, 'next');
 });
+
+test('a run_code that starts a background job reminds to end with text', () => {
+	const c = makeCtx();
+	const code = 'const r = await tools.pwsh({ description: "Start gates", command: "x", run_in_background: true }); console.log(r.job.id);';
+	const exec = run(code, 'Start gates');
+	assert.equal(c.pre(exec).kind, 'next');
+	const out = c.post(exec, { content: [{ type: 'text', text: '{"kind":"background","jobId":"pwsh-1"}' }] });
+	assert.equal(out.kind, 'accept');
+	const text = out.content.map((b) => b.text || '').join('');
+	assert.match(text, /background job is now running/);
+	assert.match(text, /assistant text/);
+});
+
+test('a direct pwsh that starts a background job gets the same reminder', () => {
+	const c = makeCtx();
+	const exec = pwsh('node tools/gate-all.mjs', { run_in_background: true });
+	const out = c.post(exec, { content: [{ type: 'text', text: '{"kind":"background","jobId":"pwsh-2"}' }] });
+	assert.equal(out.kind, 'accept');
+	assert.match(out.content.map((b) => b.text || '').join(''), /background job is now running/);
+});
+
+test('the job-start reminder is issued once per turn', () => {
+	const turnAgent = { id: 'turn-job', phase: { kind: 'running', turn: 1 } };
+	const c = makeCtx();
+	const exec = { name: 'pwsh', agent: turnAgent, arguments: { command: 'x', run_in_background: true } };
+	assert.equal(c.post(exec, { content: [{ type: 'text', text: '{"kind":"background","jobId":"pwsh-3"}' }] }).kind, 'accept');
+	assert.equal(c.post(exec, { content: [{ type: 'text', text: '{"kind":"background","jobId":"pwsh-4"}' }] }).kind, 'next');
+});
+
+test('a no-op on the first call of a turn says the turn just started', () => {
+	const c = makeCtx();
+	const denied = c.pre(run('console.log("ok");', 'cleanup'));
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /first call of the turn/);
+});
+
+test('a no-op after a job start points at the background job', () => {
+	const turnAgent = { id: 'job-noop', phase: { kind: 'running', turn: 2 } };
+	const c = makeCtx();
+	c.post({ name: 'pwsh', agent: turnAgent, arguments: { command: 'x', run_in_background: true } }, { content: [{ type: 'text', text: '{"kind":"background","jobId":"pwsh-5"}' }] });
+	const denied = c.pre({ name: 'run_code', agent: turnAgent, arguments: { code: 'console.log("ok")', description: 'Wait' } });
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /background job started this turn/);
+});
