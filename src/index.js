@@ -16,11 +16,13 @@
 // What it does, all through the host-plane tool pipeline:
 //   1. job_output with wait: true is a bounded probe: <= 20 s per call, only
 //      while the job is younger than 2 minutes, at most 40 s in total per job.
-//   2. A foreground pwsh nested in run_code may not declare a timeout above
-//      the program deadline — that command would be cut off mid-flight.
-//   3. run_code taking longer than 45 s, or dying on its deadline, gets a hint
-//      that says which budget that was and that long work belongs in the
-//      background.
+//   2. A foreground pwsh (nested in run_code, or called directly in standard
+//      mode) may not declare a timeout above the program deadline — that
+//      command would be cut off mid-flight or hold the whole turn.
+//   3. run_code or a direct pwsh taking longer than 45 s of foreground work
+//      gets a hint that says long work belongs in the background; run_code
+//      dying on its deadline, or a direct pwsh that hit its timeout, gets a
+//      hint naming that budget.
 //   4. Four consecutive status probes (run_code/pwsh that only read job status,
 //      logs, processes or the clock; or a direct no-wait job_output) inside
 //      120 s are denied: answer from the state already known and end the turn.
@@ -85,6 +87,12 @@ const NOOP_HINT = '[loop-guard] that program only printed a constant; it did not
 function slowHint(sec, perCallMaxMs) {
 	return '[wait-guard] this program held the turn for ' + sec + 's of foreground work. Anything that long belongs in the background: start it with pwsh({ run_in_background: true }), then end the turn - the completion notice opens the next one. Foreground seconds are latency the user pays for, and the program deadline will kill anything past the default budget.';
 }
+
+function slowPwshHint(sec) {
+	return '[wait-guard] this command held the turn for ' + sec + 's of foreground work. Anything that long belongs in the background: call pwsh with run_in_background: true, then end the turn - the completion notice opens the next one. Foreground seconds are latency the user pays for.';
+}
+
+const PWSH_TIMEOUT_HINT = '[wait-guard] that foreground command hit its timeout and was aborted; whatever it already did stays done. Anything that may outlive the call belongs in the background: call pwsh with run_in_background: true, then end the turn - the completion notice opens the next one.';
 
 // A program that only reads state: job status, logs, process list, clock.
 const STATUS_RE = /\bjob_output\s*\(|Get-CimInstance|Get-Date\b|Get-Content\b[^\n]*(\.log|-Tail)|Get-ChildItem\b[^\n]*(log|eps)|Select-String\b[^\n]*\.log|Get-Process\b|Wait-Process\b|Test-Path\b[^\n]*log/i;
@@ -524,15 +532,30 @@ function apply(ctx, config) {
 				started.set(exec, Date.now());
 				return next();
 			}
-			if (exec.name === 'pwsh' && exec.parent !== undefined) {
+			if (exec.name === 'pwsh') {
 				const a = exec.arguments || {};
+				if (exec.parent !== undefined) {
+					if (a.run_in_background === true) return next();
+					const t = typeof a.timeoutMs === 'number' ? a.timeoutMs : null;
+					if (t === null || t <= cfg.programDeadlineMs) return next();
+					return {
+						kind: 'deny',
+						reason: '[wait-guard] this foreground command asks for ' + t + 'ms inside run_code, whose own deadline defaults to ' + cfg.programDeadlineMs + 'ms. The program dies at that deadline and the command is aborted with it. Start it as a background job (run_in_background: true) and end the turn; a command that really finishes in seconds does not need a timeout above ' + cfg.programDeadlineMs + 'ms.'
+					};
+				}
+				// Direct pwsh (standard mode): time it so a long foreground run gets
+				// the same hint run_code gets, and refuse a foreground timeout that
+				// would hold the whole turn.
+				started.set(exec, Date.now());
 				if (a.run_in_background === true) return next();
 				const t = typeof a.timeoutMs === 'number' ? a.timeoutMs : null;
-				if (t === null || t <= cfg.programDeadlineMs) return next();
-				return {
-					kind: 'deny',
-					reason: '[wait-guard] this foreground command asks for ' + t + 'ms inside run_code, whose own deadline defaults to ' + cfg.programDeadlineMs + 'ms. The program dies at that deadline and the command is aborted with it. Start it as a background job (run_in_background: true) and end the turn; a command that really finishes in seconds does not need a timeout above ' + cfg.programDeadlineMs + 'ms.'
-				};
+				if (t !== null && t > cfg.programDeadlineMs) {
+					return {
+						kind: 'deny',
+						reason: '[wait-guard] this foreground pwsh asks for ' + t + 'ms; anything above ' + cfg.programDeadlineMs + 'ms holds the whole turn. Start it as a background job (run_in_background: true) and end the turn - the completion notice opens the next one; a command that really finishes in seconds does not need a timeout above ' + cfg.programDeadlineMs + 'ms.'
+					};
+				}
+				return next();
 			}
 			if (exec.name !== 'job_output') return next();
 			const a = exec.arguments || {};
@@ -587,11 +610,27 @@ function apply(ctx, config) {
 				return next();
 			}
 			// A direct pwsh that starts a background job: tell the model right
-			// here that ending the turn is text, not a placeholder call.
+			// here that ending the turn is text, not a placeholder call. A direct
+			// foreground pwsh that ran long gets the same hint run_code gets, and
+			// one that hit its timeout is pointed at the background.
 			if (exec.name === 'pwsh') {
 				const a = argsOf(exec);
+				const began = started.get(exec);
+				if (began !== undefined) started.delete(exec);
+				const held = began === undefined ? 0 : Date.now() - began;
 				if (a.run_in_background === true && result && result.isError !== true && Array.isArray(result.content) && hintForJobStart(exec)) {
 					return { kind: 'accept', content: [...result.content, { type: 'text', text: JOB_START_HINT }] };
+				}
+				if (exec.parent !== undefined) return next();
+				if (result && result.isError === true && Array.isArray(result.content)) {
+					const text = result.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('');
+					if (/timed out|timeout|deadline|超时/i.test(text) && text.indexOf('[wait-guard]') < 0 && text.indexOf('[loop-guard]') < 0) {
+						return { kind: 'accept', content: [...result.content, { type: 'text', text: PWSH_TIMEOUT_HINT }] };
+					}
+					return next();
+				}
+				if (held > cfg.slowProgramMs && result && Array.isArray(result.content)) {
+					return { kind: 'accept', content: [...result.content, { type: 'text', text: slowPwshHint(Math.round(held / 1000)) }] };
 				}
 				return next();
 			}

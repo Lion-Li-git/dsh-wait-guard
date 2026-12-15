@@ -17,8 +17,8 @@ dsh plugin --profile <profile> add github:Lion-Li-git/dsh-wait-guard
 八件事，全部走宿主平面的 `tools/pre-execute` / `tools/post-execute`，不改任何工具实现。
 
 1. **`job_output` 的 `wait: true` 变成有预算的探测**：单次 ≤ 20 秒；只允许在任务开始后 2 分钟内；同一个任务累计 ≤ 40 秒。超出的调用立即被拒（1ms 级），并把「结束回合、等完成通知」写进拒绝理由。
-2. **嵌套在 `run_code` 里的前台 `pwsh`**：如果它的 `timeoutMs` 超过 `run_code` 的程序截止时间（默认 120000ms），直接拒绝——那条命令会在截止点被连带中止，等也白等。
-3. **`run_code` 的耗时反馈**：程序在前台占用超过 45 秒，或撞到 `execution deadline reached`，结果后追加一段说明：那是程序自己的预算（可调），不是任务上限；长活应该 `run_in_background` 然后结束回合。
+2. **前台 `pwsh` 的 `timeoutMs` 上限**：嵌套在 `run_code` 里的前台 `pwsh`，以及**标准模式下直接调用的 `pwsh`**，如果 `timeoutMs` 超过程序截止时间（默认 120000ms），直接拒绝——嵌套的那条会在截止点被连带中止，直接调用的那条会把整轮卡住；两者都提示改用 `run_in_background: true` 然后结束回合。
+3. **前台耗时反馈**：`run_code` 在前台占用超过 45 秒，或撞到 `execution deadline reached`，结果后追加一段说明；**标准模式下直接调用的 `pwsh` 超过 45 秒**也会追加同样的提示（实测 2026-12-15 标准会话里 175 次 `pwsh`、最长 288 秒、16 次 `timeoutMs` 超过 120 秒，此前一次提示都没有）；直接 `pwsh` 撞到超时错误时，追加改用后台的提示。长活应该 `run_in_background` 然后结束回合。
 4. **状态轮询熔断**：同一 agent 在 120 秒内连续 4 次「只查状态」就 `deny`——`run_code` / 直接 `pwsh` 的命令体只读 job 状态、日志尾巴、进程列表、时钟，且不含写操作；直接的无 wait `job_output` 也算。**第一次探针如果读到「仍在运行」的 job，结果后立刻追加提醒**：别再轮询、直接结束本轮，等 job 完成通知开下一轮；**启动后台任务的那一刻（`pwsh` 带 `run_in_background`，或 `run_code` 里启动后台任务）也会追加同样的提醒**，说明结束回合=写一行 assistant 文本，不要用占位/轮询调用去等。若探针读到的是**已结束**的 job（job id 能查到且状态不是 running），那是取结果、不是轮询，不计入也不拒绝，并把计数清零；`run_code` 里带 `job_output({ wait: true })` 的有界等待由等待规则负责，不算探针；如果这次等待结束时 job 已完成，还会把轮询计数清零，下一条就是取结果。拒绝理由要求「用已知状态直接回答、说明 job 仍在跑、结束 turn」，第 2 次拒绝升级为「后续每次探针都会被拒」。任何写操作/工作型命令（`git add`、`npm run`、`node tools/`、`write`/`edit`、`Start-Process` 等）把计数清零；超过 120 秒或进入新 turn 自动清零。**只拒绝，不 cancel turn。**
 5. **no-op run_code 熔断**：程序是空的/只有注释/只有裸 `return`/只有常量 `return "done"`/只有 `console.log("常数")`，或 `description` 是 `No-op` 的调用，一律视为「什么也不做」。**0.3.8 起默认 `noopLimit = 1`：第一次就 `deny`**，理由要求「不要再调工具，直接把最终回答写进 assistant 文本」。收尾型 description（`Marker` / `End` / `Final` / `Finish` / `Stop` / `Done` / `No-op` / 完成 / 收尾 / 结束）会得到更明确的一句「这里没有 finish/marker 调用」；上一 turn 尝试过空调用/marker 时，本 turn 首个空调用用「previous turn」理由拒绝。**如果这个空调用是本 turn 的第一次调用**，理由会补一句「本轮刚开始：先回答用户或先干活，不要用占位开轮」；**如果本 turn 启动过后台任务**，理由会补一句「后台任务已在跑：用一行文本结束本轮，等完成通知」——直接把 2026-12-11 那类“起 job 后想 park”的触发点说透。`noopLimit` 仍可配置：设为 N 时前 N-1 次放行并附纠正提示，第 N 次拒绝，第 N+1 次 `cancel` 当前 turn。实证（2026-12-11 会话）：42 个 turn 里 45 次空调用，模型把 marker 改叫 `占位` / `等待 CI 通知` 绕过了按 description 的规则；0.3.8 改为只看程序本身。
 6. **JS 解析错误提示**：`run_code` 报 `Expected ',', got 'ident'` / `Unexpected token` / `Invalid or unexpected token` 时，追加「模板字符串反引号」提示，并报出程序里的反引号个数。PowerShell 的 `` `t `` / `` `n ``、Markdown 里的反引号都会提前结束 JS 模板。
@@ -65,8 +65,8 @@ no-op 循环是第三层（session af4c3351，11-13）：
     youngMs: 120000          # 只允许等「年龄小于它」的任务
     totalBudgetMs: 40000     # 同一任务累计等待上限
     defaultWaitMs: 30000     # 调用方没传 timeout_ms 时按它算
-    slowProgramMs: 45000     # run_code 超过它就追加慢提示
-    programDeadlineMs: 120000 # run_code 的默认程序截止时间
+    slowProgramMs: 45000     # run_code 或直接 pwsh 超过它就追加慢提示
+    programDeadlineMs: 120000 # run_code 的程序截止时间 / 直接 pwsh 的前台超时上限
     probeLimit: 4            # 连续第几次状态探针开始拒绝
     probeWindowMs: 120000    # 探针/空调用计数窗口；超过就清零
     noopLimit: 1             # 第几次 no-op run_code 开始拒绝（默认 1：第一次就拒）
@@ -88,10 +88,11 @@ no-op 循环是第三层（session af4c3351，11-13）：
 npm test
 ```
 
-`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、**默认 no-op 第一次即拒**、同一 turn 两次 no-op 即 cancel/followup、`noopLimit=3` 下的三次预算与升级、收尾型描述（Marker/End/Final/Finish/Stop/Done/No-op）首次即拒、第 2 次 marker 拒绝后 cancel、marker 拒绝后中性空调用仍拒、上一 turn 有空调用时本 turn 首个空调用拒绝、`noopLimit=3` 下干净 turn 解除约定、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效、后台任务启动时的结束回合提醒（run_code 与直接 pwsh、每 turn 只提醒一次）、turn 第一步空调用补「本轮刚开始」、启动过后台任务后的空调用补「后台任务已在跑」。
+`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、**默认 no-op 第一次即拒**、同一 turn 两次 no-op 即 cancel/followup、`noopLimit=3` 下的三次预算与升级、收尾型描述（Marker/End/Final/Finish/Stop/Done/No-op）首次即拒、第 2 次 marker 拒绝后 cancel、marker 拒绝后中性空调用仍拒、上一 turn 有空调用时本 turn 首个空调用拒绝、`noopLimit=3` 下干净 turn 解除约定、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效、后台任务启动时的结束回合提醒（run_code 与直接 pwsh、每 turn 只提醒一次）、turn 第一步空调用补「本轮刚开始」、启动过后台任务后的空调用补「后台任务已在跑」、直接 pwsh 前台 timeout 超预算即拒、直接 pwsh 跑久后的慢提示、直接 pwsh 超时后的后台提示。
 
 ## 版本
 
+- **0.3.10**（2026-12-15）：补齐标准模式（非 PTC）。实证：12-15 标准会话里 175 次直接 `pwsh`，最长 288 秒，16 次 `timeoutMs` 超过 120 秒（最高 600000），插件只触发了 1 条后台任务提醒——因为原来的前台耗时/超时逻辑都只挂在 `run_code` 上。现在直接调用的 `pwsh` 也会：(1) 前台 `timeoutMs` 默认上限 120000，超出就拒绝并提示 `run_in_background: true`；(2) 超过 45 秒的前台调用在结果后追加慢提示；(3) 撞到超时错误时追加改用后台的提示。`run_code` 的原有逻辑不变。
 - **0.3.9**（2026-12-13）：后台任务触发点。实证 session aa1e2490：52 个 turn 里 25 个是后台任务完成通知，模型在「起 job → 等通知」里频繁想 park；18 次空调用全部被 0.3.8 拒掉，但其中 9 次紧跟探针提醒（“end the turn”），另 1 次是 turn 第一步（T24 S1，用户正在问问题）。现在：(1) 启动后台任务时（`pwsh` 带 `run_in_background`，或 `run_code` 内启动）立即在结果后追加提醒：「结束回合 = 写一行 assistant 文本，不要用占位/轮询调用去等」；(2) 探针提醒改成 “end this turn by writing a one-line status as assistant text - a tool call does not end the turn”；(3) 空调用是本 turn 第一次调用时补一句「本轮刚开始」，本 turn 启动过后台任务时补一句「后台任务已在跑」。
 - **0.3.8**（2026-12-11）：默认 `noopLimit = 1`。实证 session 66447e18：206 个 turn、45 次空调用，0.3.7 拒了 36 次（12 次 marker、23 次跨 turn、1 次其他），但模型把 marker 改叫 `占位`（31 次里 8 次放行）和 `等待 CI 通知`（1 次放行），还有 marker 被拒后同一 turn 再发中性空调用被放行。按 description 匹配永远慢一步；现在任何纯空调用第一次就拒，description 只用来选更明确的拒绝理由。`noopLimit` 仍可配置。
 - **0.3.7**（2026-12-08）：noop 源头治理。分析四个有 noop 的长会话（f2f41eee / 3d1cb045 / 1d1d41c5 / 7715716a）：noop 是模型把「结束回合」表达成了 run_code 的常量返回或 `console.log`（description 直接写 `Marker` / `End` / `Noop`），第一次放行后这个「marker 约定」会进转录并在后续 turn 复制——3d1cb045 的 noop/turn 从 0.45 涨到 0.93 再涨到 1.95，而两个从没出现过的长 PTC 会话（2b7cc70b / bab5fa05）全程为 0。现在：(1) 收尾型 description 的 no-op **第一次就 deny**；(2) 上一 turn 尝试过空调用/marker，本 turn 第一个空调用也直接 deny，一个干净 turn 自动解除。0.3.5 的首次 running-job 提醒、0.3.4 的 no-op 纠正保持不变。

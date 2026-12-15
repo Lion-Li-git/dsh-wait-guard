@@ -561,3 +561,30 @@ test('a no-op after a job start points at the background job', () => {
 	assert.equal(denied.kind, 'deny');
 	assert.match(denied.reason, /background job started this turn/);
 });
+
+test('a direct pwsh asking for a foreground timeout above the budget is denied', () => {
+	const c = makeCtx();
+	const denied = c.pre(pwsh('node tools/gate.mjs', { timeoutMs: 600000 }));
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /run_in_background/);
+	assert.equal(c.pre(pwsh('node tools/spec.mjs', { timeoutMs: 120000 })).kind, 'next');
+});
+
+test('a direct pwsh that ran long carries the slow foreground hint', () => {
+	const c = makeCtx({ slowProgramMs: -1 });
+	const exec = pwsh('node tools/gate.mjs', { timeoutMs: 60000 });
+	assert.equal(c.pre(exec).kind, 'next');
+	const out = c.post(exec, { content: [{ type: 'text', text: 'all gates passed' }] });
+	assert.equal(out.kind, 'accept');
+	const text = out.content.map((b) => b.text || '').join('');
+	assert.match(text, /held the turn/);
+	assert.match(text, /run_in_background/);
+});
+
+test('a direct pwsh that hit its timeout carries the background hint', () => {
+	const c = makeCtx();
+	const exec = pwsh('node tools/gate.mjs');
+	const out = c.post(exec, { isError: true, content: [{ type: 'text', text: 'Error: command timed out after 60000 ms' }] });
+	assert.equal(out.kind, 'accept');
+	assert.match(out.content.map((b) => b.text || '').join(''), /run_in_background/);
+});
