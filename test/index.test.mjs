@@ -4,11 +4,12 @@ import { apply } from '../src/index.js';
 
 const jobs = { get: () => ({ status: 'running', startedAt: Date.now() }) };
 
-function makeCtx(config, jobTable) {
+function makeCtx(config, jobTable, extra = {}) {
 	const jobService = jobTable === undefined
-		? jobs
+		? { ...jobs, list: extra.jobList }
 		: {
-			get: (id) => (Object.hasOwn(jobTable, id) ? { id, status: jobTable[id], startedAt: Date.now() } : undefined)
+			get: (id) => (Object.hasOwn(jobTable, id) ? { id, status: jobTable[id], startedAt: Date.now() } : undefined),
+			list: extra.jobList
 		};
 	const handlers = new Map();
 	const ctx = {
@@ -16,7 +17,7 @@ function makeCtx(config, jobTable) {
 			if (!handlers.has(name)) handlers.set(name, []);
 			handlers.get(name).push(fn);
 		},
-		get: (name) => (name === 'jobs' ? jobService : undefined)
+		get: (name) => (name === 'jobs' ? jobService : name === 'goals' ? extra.goals : undefined)
 	};
 	apply(ctx, config);
 	const fire = (name, ...args) => {
@@ -587,4 +588,81 @@ test('a direct pwsh that hit its timeout carries the background hint', () => {
 	const out = c.post(exec, { isError: true, content: [{ type: 'text', text: 'Error: command timed out after 60000 ms' }] });
 	assert.equal(out.kind, 'accept');
 	assert.match(out.content.map((b) => b.text || '').join(''), /run_in_background/);
+});
+
+function fakeGoals(view) {
+	const goals = {
+		state: view,
+		pauseCalls: 0,
+		resumeCalls: 0,
+		get: () => (goals.state ? { ...goals.state } : undefined),
+		pause: (agent, ref) => {
+			goals.pauseCalls += 1;
+			if (!goals.state || goals.state.id !== ref.id || goals.state.revision !== ref.revision) throw new Error('stale goal ref');
+			goals.state = { ...goals.state, phase: 'paused', activation: 'disarmed', revision: goals.state.revision + 1 };
+			return { ...goals.state };
+		},
+		resume: (agent, ref) => {
+			goals.resumeCalls += 1;
+			if (!goals.state || goals.state.id !== ref.id || goals.state.revision !== ref.revision) throw new Error('stale goal ref');
+			goals.state = { ...goals.state, phase: 'active', activation: 'armed', revision: goals.state.revision + 1 };
+			return { ...goals.state };
+		}
+	};
+	return goals;
+}
+
+test('create_goal is allowed by default and can be hard-disabled with allowGoal: false', () => {
+	const c = makeCtx();
+	assert.equal(c.pre({ name: 'create_goal', agent, arguments: { objective: 'x' } }).kind, 'next');
+	const c2 = makeCtx({ allowGoal: false });
+	const denied = c2.pre({ name: 'create_goal', agent, arguments: { objective: 'x' } });
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /create_goal is disabled/);
+	const nested = c2.pre({ name: 'create_goal', agent, parent: {}, arguments: { objective: 'x' } });
+	assert.equal(nested.kind, 'deny');
+});
+
+test('create_goal and update_goal resume are denied while a background job is running', () => {
+	const running = makeCtx(undefined, undefined, { jobList: () => [{ id: 'j1', status: 'running' }] });
+	const denied = running.pre({ name: 'create_goal', agent, arguments: { objective: 'x' } });
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /background job is running/);
+	const g = (action) => ({ name: 'update_goal', agent, arguments: { goal_id: 'g1', revision: 2, action } });
+	const resume = running.pre(g('resume'));
+	assert.equal(resume.kind, 'deny');
+	assert.match(resume.reason, /background job is running/);
+	assert.equal(running.pre(g('pause')).kind, 'next');
+	assert.equal(running.pre(g('complete')).kind, 'next');
+	assert.equal(running.pre(g('blocked')).kind, 'next');
+	const idle = makeCtx(undefined, undefined, { jobList: () => [{ id: 'j1', status: 'completed' }] });
+	assert.equal(idle.pre({ name: 'create_goal', agent, arguments: { objective: 'x' } }).kind, 'next');
+	assert.equal(idle.pre(g('resume')).kind, 'next');
+});
+
+test('a goal is paused when a background job starts and resumed once jobs settle', () => {
+	let running = true;
+	const goals = fakeGoals({ id: 'g1', revision: 1, phase: 'active', activation: 'armed' });
+	const c = makeCtx(undefined, undefined, { goals, jobList: () => (running ? [{ id: 'j1', status: 'running' }] : []) });
+	const start = pwsh('node tools/gate.mjs', { run_in_background: true });
+	const out = c.post(start, { content: [{ type: 'text', text: '{"kind":"background","jobId":"pwsh-1"}' }] });
+	assert.equal(goals.pauseCalls, 1);
+	assert.equal(goals.state.phase, 'paused');
+	assert.match(out.content.map((b) => b.text || '').join(''), /goal was paused/);
+	// still running: a tool call does not resume it
+	assert.equal(c.pre({ name: 'read', agent, arguments: { file_path: 'x' } }).kind, 'next');
+	assert.equal(goals.resumeCalls, 0);
+	// job settled: the next tool call resumes the goal this plugin paused
+	running = false;
+	assert.equal(c.pre({ name: 'read', agent, arguments: { file_path: 'x' } }).kind, 'next');
+	assert.equal(goals.resumeCalls, 1);
+	assert.equal(goals.state.phase, 'active');
+	assert.equal(c.pre({ name: 'create_goal', agent, arguments: { objective: 'x' } }).kind, 'next');
+});
+
+test('a paused goal the plugin did not pause is never auto-resumed', () => {
+	const goals = fakeGoals({ id: 'g1', revision: 1, phase: 'paused', activation: 'disarmed' });
+	const c = makeCtx(undefined, undefined, { goals, jobList: () => [] });
+	assert.equal(c.pre({ name: 'read', agent, arguments: { file_path: 'x' } }).kind, 'next');
+	assert.equal(goals.resumeCalls, 0);
 });

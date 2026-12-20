@@ -58,12 +58,24 @@
 //      synthetic user message asks for a text-only answer, so the model cannot
 //      keep emitting denied calls forever. One auto-recovery per 120 s.
 //      Bogus-name denials never cancel: the model recovers on the next step.
+//   9. Goal ("计划") tools: an active goal keeps the goal-round driver opening
+//      <goal_round> turns at every idle, and during background jobs each round
+//      is a status poll - session 3e271c2c ran 18 goal rounds in 25 minutes
+//      before a manual pause (default cap 256). Goals are allowed while the
+//      agent has no running background job. With blockGoalWhileJobs (default)
+//      create_goal and update_goal resume are denied while a background job is
+//      running. With pauseGoalWhileJobs (default) an active armed goal is
+//      paused via ctx.goals when a background job starts, and resumed when no
+//      background job is running again. allowGoal false is a hard switch that
+//      denies create_goal / resume always; pause, complete, blocked, get_goal
+//      and edit stay allowed so an existing goal can always be stopped.
 //
 // Everything fails open: unknown tools, missing services, missing jobs.
 //
-// Config (all optional, milliseconds):
+// Config (all optional, milliseconds; allowGoal is a boolean):
 //   perCallMaxMs, youngMs, totalBudgetMs, defaultWaitMs,
-//   slowProgramMs, programDeadlineMs, probeLimit, probeWindowMs, noopLimit
+//   slowProgramMs, programDeadlineMs, probeLimit, probeWindowMs, noopLimit,
+//   allowGoal
 
 const name = 'dsh-wait-guard';
 const inject = ['tools'];
@@ -77,7 +89,10 @@ const DEFAULTS = Object.freeze({
 	programDeadlineMs: 120000,
 	probeLimit: 4,
 	probeWindowMs: 120000,
-	noopLimit: 1
+	noopLimit: 1,
+	allowGoal: true,
+	blockGoalWhileJobs: true,
+	pauseGoalWhileJobs: true
 });
 
 const DEADLINE_HINT = '[wait-guard] execution deadline reached is run_code own program budget, not a limit on the task or on the command. The nested call was aborted at that deadline; whatever the command already did stays done. For anything that may outlive the program, do not nest it: call pwsh with run_in_background: true, then end the turn - the completion notice opens the next one.';
@@ -121,6 +136,16 @@ const PROBE_HINT = '[loop-guard] that job is still running: polling it returns t
 const JOB_START_HINT = '[loop-guard] a background job is now running. If nothing else can be done until it finishes, end this turn with a one-line status as assistant text - the completion notice opens the next turn. Do not call run_code, job_output or a placeholder to wait: a tool call does not end the turn, and polling or a no-op call will be denied.';
 const JOB_START_RE = /run_in_background\s*:\s*(?:true|!0|1)\b/;
 const JOB_START_RESULT_RE = /"jobId"|"kind"\s*:\s*"background"|background job|jobId/;
+
+// Goal rounds: an active goal opens <goal_round> turns at every idle. While a
+// background job runs, each round becomes a status poll - session 3e271c2c had
+// 18 rounds in 25 minutes before the user paused it (default cap 256). Goals
+// stay allowed; only the background-job case is blocked/paused.
+const GOAL_DISABLED_REASON = '[wait-guard] create_goal is disabled here (allowGoal=false). Work in the current turn and finish with a text status; use todo_write for a checklist.';
+const GOAL_DISABLED_RESUME_REASON = '[wait-guard] update_goal resume is disabled here (allowGoal=false). Leave the goal paused and work in the current turn.';
+const GOAL_JOB_CREATE_REASON = '[wait-guard] a background job is running right now, so create_goal is denied: an active goal keeps opening automatic <goal_round> turns at every idle, and while the job runs every round becomes a status poll (session 3e271c2c: 18 rounds in 25 minutes). Wait for the job completion notice, end this turn with a text status, and create the goal after the job settles.';
+const GOAL_JOB_RESUME_REASON = '[wait-guard] a background job is running right now, so update_goal resume is denied: the goal would auto-continue at every idle and poll the job status. Leave it paused until the job completion notice arrives.';
+const GOAL_PAUSED_NOTE = '[wait-guard] the active goal was paused while this background job runs: it would otherwise keep opening <goal_round> turns that only poll status. It resumes automatically once no background job is running.';
 
 // A run_code that does nothing: description "No-op", an empty program, a
 // single constant console.log, or a bare/constant return. The last shape is the
@@ -187,6 +212,9 @@ function apply(ctx, config) {
 	const callState = new Map();
 	const jobHintAt = new Map();
 	const jobStartedAt = new Map();
+	// agent id -> goal id we paused because a background job is running; used
+	// to auto-resume only goals this plugin paused, never a user's pause.
+	const pausedByPlugin = new Map();
 
 	const agentKey = (exec) => {
 		const agent = exec && exec.agent;
@@ -519,12 +547,90 @@ function apply(ctx, config) {
 		return { kind: 'deny', reason };
 	};
 
+	const goalsOf = () => {
+		try { return ctx.get('goals'); } catch { return undefined; }
+	};
+	const runningJobs = (exec) => {
+		const jobs = ctx.get('jobs');
+		const id = exec && exec.agent && exec.agent.id;
+		if (!jobs || !id || typeof jobs.list !== 'function') return [];
+		try {
+			const list = jobs.list(id);
+			return Array.isArray(list) ? list.filter((j) => j && j.status === 'running') : [];
+		} catch { return []; }
+	};
+	const pauseGoalForJob = (exec) => {
+		if (cfg.pauseGoalWhileJobs === false) return '';
+		const goals = goalsOf();
+		const agent = exec && exec.agent;
+		const key = agentKey(exec);
+		if (!goals || !agent || !key || typeof goals.get !== 'function' || typeof goals.pause !== 'function') return '';
+		try {
+			const view = goals.get(agent);
+			if (!view || view.phase !== 'active' || view.activation !== 'armed') return '';
+			goals.pause(agent, { id: view.id, revision: view.revision });
+			pausedByPlugin.set(key, { id: view.id });
+			return GOAL_PAUSED_NOTE;
+		} catch { return ''; }
+	};
+	// At pre-execute: resume a goal this plugin paused once no background job
+	// is running; pause an active armed goal (e.g. one created by /goal) while
+	// background jobs are still running.
+	const adjustGoal = (exec) => {
+		const key = agentKey(exec);
+		const agent = exec && exec.agent;
+		const goals = goalsOf();
+		if (!key || !agent || !goals || typeof goals.get !== 'function') return null;
+		if (cfg.pauseGoalWhileJobs === false) return null;
+		let view;
+		try { view = goals.get(agent) || null; } catch { return null; }
+		const paused = pausedByPlugin.get(key);
+		if (paused) {
+			if (!view || view.id !== paused.id || view.phase !== 'paused') {
+				pausedByPlugin.delete(key);
+				return null;
+			}
+			if (runningJobs(exec).length > 0) return null;
+			try {
+				goals.resume(agent, { id: view.id, revision: view.revision });
+				pausedByPlugin.delete(key);
+				if (exec.name === 'update_goal' && argsOf(exec).action === 'resume') {
+					return { kind: 'deny', reason: '[wait-guard] the goal was resumed automatically because no background job is running any more; no update_goal resume needed.' };
+				}
+			} catch {}
+			return null;
+		}
+		if (view && view.phase === 'active' && view.activation === 'armed' && runningJobs(exec).length > 0) {
+			try {
+				goals.pause(agent, { id: view.id, revision: view.revision });
+				pausedByPlugin.set(key, { id: view.id });
+			} catch {}
+		}
+		return null;
+	};
+	const goalCheck = (exec) => {
+		const isCreate = exec.name === 'create_goal';
+		const isResume = exec.name === 'update_goal' && argsOf(exec).action === 'resume';
+		if (!isCreate && !isResume) return null;
+		if (cfg.allowGoal === false) {
+			return { kind: 'deny', reason: isCreate ? GOAL_DISABLED_REASON : GOAL_DISABLED_RESUME_REASON };
+		}
+		if (cfg.blockGoalWhileJobs !== false && runningJobs(exec).length > 0) {
+			return { kind: 'deny', reason: isCreate ? GOAL_JOB_CREATE_REASON : GOAL_JOB_RESUME_REASON };
+		}
+		return null;
+	};
+
 	ctx.on('tools/pre-execute', (exec, next) => {
 		try {
 			if (exec) {
 				noteCall(exec);
+				const adjusted = adjustGoal(exec);
+				if (adjusted) return adjusted;
 				const impossible = bogusCheck(exec);
 				if (impossible) return impossible;
+				const goalDenied = goalCheck(exec);
+				if (goalDenied) return goalDenied;
 				const denied = probeCheck(exec);
 				if (denied) return denied;
 			}
@@ -618,8 +724,14 @@ function apply(ctx, config) {
 				const began = started.get(exec);
 				if (began !== undefined) started.delete(exec);
 				const held = began === undefined ? 0 : Date.now() - began;
-				if (a.run_in_background === true && result && result.isError !== true && Array.isArray(result.content) && hintForJobStart(exec)) {
-					return { kind: 'accept', content: [...result.content, { type: 'text', text: JOB_START_HINT }] };
+				if (a.run_in_background === true && result && result.isError !== true && Array.isArray(result.content)) {
+					const parts = [];
+					if (hintForJobStart(exec)) parts.push(JOB_START_HINT);
+					const paused = pauseGoalForJob(exec);
+					if (paused) parts.push(paused);
+					if (parts.length > 0) {
+						return { kind: 'accept', content: [...result.content, ...parts.map((text) => ({ type: 'text', text }))] };
+					}
 				}
 				if (exec.parent !== undefined) return next();
 				if (result && result.isError === true && Array.isArray(result.content)) {
@@ -676,8 +788,14 @@ function apply(ctx, config) {
 			const codeText = typeof argsOf(exec).code === 'string' ? argsOf(exec).code : '';
 			if (result && Array.isArray(result.content) && JOB_START_RE.test(codeText)) {
 				const out = result.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('');
-				if (JOB_START_RESULT_RE.test(out) && hintForJobStart(exec)) {
-					return { kind: 'accept', content: [...result.content, { type: 'text', text: JOB_START_HINT }] };
+				if (JOB_START_RESULT_RE.test(out)) {
+					const parts = [];
+					if (hintForJobStart(exec)) parts.push(JOB_START_HINT);
+					const paused = pauseGoalForJob(exec);
+					if (paused) parts.push(paused);
+					if (parts.length > 0) {
+						return { kind: 'accept', content: [...result.content, ...parts.map((text) => ({ type: 'text', text }))] };
+					}
 				}
 			}
 			// A no-op that succeeded produces only the constant ("ok", "done");
