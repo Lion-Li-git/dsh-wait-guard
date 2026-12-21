@@ -25,6 +25,7 @@ dsh plugin --profile <profile> add github:Lion-Li-git/dsh-wait-guard
 7. **no-op 连续无视拒绝时强制中止 + 自动恢复**：no-op 循环第 2 次被拒后，插件会 `cancel` 当前 turn（不是只回一条错误），并 `followup` 一条 user 角色的「只输出文字、直接回答」消息，让模型在新 turn 里收尾。每 120 秒最多自动恢复一次；恢复后如果又空转，只中止、不再自动 followup，避免恢复本身变成循环。状态探针不走这条路径。
 8. **假工具名拦截**：任何不可能成为工具名的调用（名字含空白、引号、尖括号或 `=`，或名字就是 `acp`）在 `pre-execute` 就被拒绝。长会话里模型会把 ACP 消息锚 `<acp tokens="2.1K" type="tool:bash">m00175</acp>` 复制进调用槽，变成工具名 `acp tokens=`；拒绝理由说明这是消息元数据而不是工具、要求用纯文本收尾。同一 turn 连续出现时只升级措辞，**不** cancel turn——模型下一条通常就恢复。真实工具名（含 `acp_cache`、`mcp__x__y`）不受影响。
 9. **Goal（计划）与后台作业协调**：DSH 的 `create_goal` 会建立一个目标，之后 `dsh-goal-round-driver` 在 agent 每次空闲时自动排队 `<goal_round>` 续行轮次（默认上限 256 轮）。后台作业期间每一轮都会变成状态轮询——实测 session 3e271c2c 在 25 分钟内跑了 18 个 goal round 才被用户手动 pause。**0.3.11 起目标默认允许**，只在后台作业存在时介入：`blockGoalWhileJobs`（默认 `true`）在有 running 后台任务时拒绝 `create_goal` 和 `update_goal({action:"resume"})`（包括 `run_code` 内嵌套调用），理由说明等作业完成通知后再建/恢复；`pauseGoalWhileJobs`（默认 `true`）在后台任务启动时通过 `ctx.goals.pause` 暂停当前 active+armed 的 goal（结果后附说明），并在没有 running 后台任务时自动 `resume` 回来（只恢复本插件暂停的 goal，用户手动暂停的不会动）；`pause` / `complete` / `blocked` / `get_goal` / `edit` 始终放行。`allowGoal: false` 作为硬开关可完全禁止 `create_goal` / `resume`。
+10. **wait_agent（子代理前台等待）预算**：`wait_agent` 的 `timeout_ms` 默认 30000、最小 10000，`run_code` 内嵌套调用（`tools.wait_agent(...)`）和标准模式直接调用都受管。单次 `timeout_ms` > `perCallMaxMs`（默认 20000，含缺省 30000）直接 deny；同一 agent 在 `probeWindowMs`（默认 120000）内累计等待请求超过 `totalBudgetMs`（默认 40000）也 deny；`timedOut: true` 的结果每 turn 只追加一次提示：子代理还在后台工作，别等了，结束回合等完成通知。实测 2026-12-21 session 32559a7d：20 次 `wait_agent(30000/20000)`，约 10 分钟前台等待，之前完全没有拦截。
 
 ## 为什么要这个
 
@@ -64,12 +65,12 @@ no-op 循环是第三层（session af4c3351，11-13）：
   config:
     perCallMaxMs: 20000      # 单次 wait 上限
     youngMs: 120000          # 只允许等「年龄小于它」的任务
-    totalBudgetMs: 40000     # 同一任务累计等待上限
+    totalBudgetMs: 40000     # 同一任务 / 同一 agent 在窗口内累计等待上限（wait_agent 也用它）
     defaultWaitMs: 30000     # 调用方没传 timeout_ms 时按它算
     slowProgramMs: 45000     # run_code 或直接 pwsh 超过它就追加慢提示
     programDeadlineMs: 120000 # run_code 的程序截止时间 / 直接 pwsh 的前台超时上限
     probeLimit: 4            # 连续第几次状态探针开始拒绝
-    probeWindowMs: 120000    # 探针/空调用计数窗口；超过就清零
+    probeWindowMs: 120000    # 探针/空调用计数窗口；wait_agent 等待预算也按它滚窗
     noopLimit: 1             # 第几次 no-op run_code 开始拒绝（默认 1：第一次就拒）
     allowGoal: true           # false：硬禁 create_goal / update_goal resume（默认 true：目标允许）
     blockGoalWhileJobs: true  # 有 running 后台任务时拒绝 create_goal / update_goal resume
@@ -92,10 +93,11 @@ no-op 循环是第三层（session af4c3351，11-13）：
 npm test
 ```
 
-`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、**默认 no-op 第一次即拒**、同一 turn 两次 no-op 即 cancel/followup、`noopLimit=3` 下的三次预算与升级、收尾型描述（Marker/End/Final/Finish/Stop/Done/No-op）首次即拒、第 2 次 marker 拒绝后 cancel、marker 拒绝后中性空调用仍拒、上一 turn 有空调用时本 turn 首个空调用拒绝、`noopLimit=3` 下干净 turn 解除约定、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效、后台任务启动时的结束回合提醒（run_code 与直接 pwsh、每 turn 只提醒一次）、turn 第一步空调用补「本轮刚开始」、启动过后台任务后的空调用补「后台任务已在跑」、直接 pwsh 前台 timeout 超预算即拒、直接 pwsh 跑久后的慢提示、直接 pwsh 超时后的后台提示、默认允许 create_goal、allowGoal:false 硬禁（含嵌套调用）、running 后台任务时拒绝 create_goal / update_goal resume、pause/complete/blocked 仍放行、后台任务启动时暂停 active+armed goal、作业结束后自动恢复本插件暂停的 goal、不自动恢复用户手动暂停的 goal。
+`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、**默认 no-op 第一次即拒**、同一 turn 两次 no-op 即 cancel/followup、`noopLimit=3` 下的三次预算与升级、收尾型描述（Marker/End/Final/Finish/Stop/Done/No-op）首次即拒、第 2 次 marker 拒绝后 cancel、marker 拒绝后中性空调用仍拒、上一 turn 有空调用时本 turn 首个空调用拒绝、`noopLimit=3` 下干净 turn 解除约定、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效、后台任务启动时的结束回合提醒（run_code 与直接 pwsh、每 turn 只提醒一次）、turn 第一步空调用补「本轮刚开始」、启动过后台任务后的空调用补「后台任务已在跑」、直接 pwsh 前台 timeout 超预算即拒、直接 pwsh 跑久后的慢提示、直接 pwsh 超时后的后台提示、默认允许 create_goal、allowGoal:false 硬禁（含嵌套调用）、running 后台任务时拒绝 create_goal / update_goal resume、pause/complete/blocked 仍放行、后台任务启动时暂停 active+armed goal、作业结束后自动恢复本插件暂停的 goal、不自动恢复用户手动暂停的 goal、wait_agent 缺省 30s/超时上限拒绝、wait_agent 嵌套调用同样受限、同 agent 等待预算（40s/120s）、timedOut 提示每 turn 一次。
 
 ## 版本
 
+- **0.3.12**（2026-12-21）：补齐子代理等待（`wait_agent`）。实证 session 32559a7d：模型在 `run_code` 里连续 20 次 `tools.wait_agent({timeout_ms:30000/20000})`，前台阻塞约 10 分钟等后台子代理，插件此前没有任何拦截（只有 2 次慢任务提示）。现在 `wait_agent`（含 `run_code` 内嵌套调用与标准模式直接调用）单次 `timeout_ms` > `perCallMaxMs`（默认 20000，含缺省 30000 的裸调用）即拒；同一 agent 在 `probeWindowMs`（120000）内累计等待超过 `totalBudgetMs`（40000）也拒；`timedOut: true` 的结果每 turn 追加一次「子代理仍在后台、结束回合等完成通知」提示。
 - **0.3.11**（2026-12-20）：Goal（计划）与后台作业协调。实证 session 3e271c2c：10:59 模型在 `run_code` 里调用 `tools.create_goal({objective})`（未传 `max_goal_rounds`，拿到默认上限 256），随后 `dsh-goal-round-driver` 在每次空闲时排队 `<goal_round>` 续行，11:00–11:24 共跑了 **18 个 goal round**，每轮只有 1–3 次调用（多数是查后台任务状态），直到用户在 T29 手动 pause。目标默认允许；只有后台作业存在时介入：`blockGoalWhileJobs` 在有 running 后台任务时拒绝 `create_goal` 与 `update_goal({action:"resume"})`（含 `run_code` 内嵌套调用）；`pauseGoalWhileJobs` 在后台任务启动时用 `ctx.goals.pause` 暂停 active+armed 的 goal 并在没有 running 任务时自动 resume（只恢复本插件暂停的 goal）；`pause`/`complete`/`blocked`/`get_goal`/`edit` 始终放行；`allowGoal: false` 可硬禁。
 - **0.3.10**（2026-12-15）：补齐标准模式（非 PTC）。实证：12-15 标准会话里 175 次直接 `pwsh`，最长 288 秒，16 次 `timeoutMs` 超过 120 秒（最高 600000），插件只触发了 1 条后台任务提醒——因为原来的前台耗时/超时逻辑都只挂在 `run_code` 上。现在直接调用的 `pwsh` 也会：(1) 前台 `timeoutMs` 默认上限 120000，超出就拒绝并提示 `run_in_background: true`；(2) 超过 45 秒的前台调用在结果后追加慢提示；(3) 撞到超时错误时追加改用后台的提示。`run_code` 的原有逻辑不变。
 - **0.3.9**（2026-12-13）：后台任务触发点。实证 session aa1e2490：52 个 turn 里 25 个是后台任务完成通知，模型在「起 job → 等通知」里频繁想 park；18 次空调用全部被 0.3.8 拒掉，但其中 9 次紧跟探针提醒（“end the turn”），另 1 次是 turn 第一步（T24 S1，用户正在问问题）。现在：(1) 启动后台任务时（`pwsh` 带 `run_in_background`，或 `run_code` 内启动）立即在结果后追加提醒：「结束回合 = 写一行 assistant 文本，不要用占位/轮询调用去等」；(2) 探针提醒改成 “end this turn by writing a one-line status as assistant text - a tool call does not end the turn”；(3) 空调用是本 turn 第一次调用时补一句「本轮刚开始」，本 turn 启动过后台任务时补一句「后台任务已在跑」。

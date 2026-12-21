@@ -666,3 +666,38 @@ test('a paused goal the plugin did not pause is never auto-resumed', () => {
 	assert.equal(c.pre({ name: 'read', agent, arguments: { file_path: 'x' } }).kind, 'next');
 	assert.equal(goals.resumeCalls, 0);
 });
+
+test('wait_agent is bounded: default 30s denied, per-call cap, per-agent budget', () => {
+	const c = makeCtx();
+	const wait = (extra = {}) => ({ name: 'wait_agent', agent, arguments: { ...extra } });
+	const bare = c.pre(wait());
+	assert.equal(bare.kind, 'deny');
+	assert.match(bare.reason, /wait_agent timeout_ms accepts at most/);
+	assert.equal(c.pre(wait({ timeout_ms: 60000 })).kind, 'deny');
+	assert.equal(c.pre(wait({ timeout_ms: 20000 })).kind, 'next');
+	assert.equal(c.pre(wait({ timeout_ms: 15000 })).kind, 'next');
+	const over = c.pre(wait({ timeout_ms: 10000 }));
+	assert.equal(over.kind, 'deny');
+	assert.match(over.reason, /already waited/);
+});
+
+test('wait_agent nested inside run_code is bounded too', () => {
+	const c = makeCtx();
+	const denied = c.pre({ name: 'wait_agent', agent, parent: {}, arguments: { timeout_ms: 30000 } });
+	assert.equal(denied.kind, 'deny');
+	const ok = c.pre({ name: 'wait_agent', agent, parent: {}, arguments: { timeout_ms: 10000 } });
+	assert.equal(ok.kind, 'next');
+});
+
+test('a timed-out wait_agent gets the end-turn hint once per turn', () => {
+	const turnAgent = { id: 'wait-agent', phase: { kind: 'running', turn: 1 } };
+	const c = makeCtx();
+	const w = (n) => ({ name: 'wait_agent', agent: turnAgent, arguments: { timeout_ms: 10000, n } });
+	const out = c.post(w(1), { content: [{ type: 'text', text: '{"timedOut":true}' }] });
+	assert.equal(out.kind, 'accept');
+	assert.match(out.content.map((b) => b.text || '').join(''), /still working in the background/);
+	assert.equal(c.post(w(2), { content: [{ type: 'text', text: '{"timedOut":true}' }] }).kind, 'next');
+	turnAgent.phase = { kind: 'running', turn: 2 };
+	assert.equal(c.post(w(3), { content: [{ type: 'text', text: '{"timedOut":true}' }] }).kind, 'accept');
+	assert.equal(c.post(w(4), { content: [{ type: 'text', text: '{"timedOut":false}' }] }).kind, 'next');
+});

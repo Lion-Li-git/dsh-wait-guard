@@ -58,7 +58,13 @@
 //      synthetic user message asks for a text-only answer, so the model cannot
 //      keep emitting denied calls forever. One auto-recovery per 120 s.
 //      Bogus-name denials never cancel: the model recovers on the next step.
-//   9. Goal ("计划") tools: an active goal keeps the goal-round driver opening
+//   9. wait_agent (subagent foreground wait): timeout_ms above perCallMaxMs is
+//      denied, and the total requested wait per agent inside probeWindowMs is
+//      capped by totalBudgetMs; wait_agent's default timeout is 30 s, more than
+//      perCallMaxMs, so a bare wait_agent is denied too. A timed-out wait
+//      (timedOut: true) gets a reminder once per turn: the subagent is still
+//      working, end the turn and let its completion notice reopen it.
+//  10. Goal ("计划") tools: an active goal keeps the goal-round driver opening
 //      <goal_round> turns at every idle, and during background jobs each round
 //      is a status poll - session 3e271c2c ran 18 goal rounds in 25 minutes
 //      before a manual pause (default cap 256). Goals are allowed while the
@@ -128,6 +134,11 @@ const WAIT_JOB_RE = /job_output\s*\(\s*\{[^}]*\bwait\s*:\s*true/;
 const JOB_ID_RE = /job_id\s*:\s*["']([^"']+)["']/g;
 
 const PROBE_HINT = '[loop-guard] that job is still running: polling it returns the same status, not the result. Stop polling and end this turn now by writing a one-line status as assistant text - a tool call does not end the turn. The job completion notice opens a new turn with the result. If there is other work, do that work now and read the job once after it has finished.';
+
+// wait_agent blocks the foreground until some input arrives (or timeout). The
+// model used it 20 times in one session (30 s each) while background subagents
+// were working; the completion notice would have opened a new turn anyway.
+const WAIT_AGENT_HINT = '[wait-guard] wait_agent returned with no new input: the subagent is still working in the background. Do not wait again; end the turn - its completion notice opens the next turn.';
 
 // Starting a background job is the other moment the model wants to "park"
 // the turn: it writes a placeholder, a Stop marker or polls, because it has
@@ -215,6 +226,10 @@ function apply(ctx, config) {
 	// agent id -> goal id we paused because a background job is running; used
 	// to auto-resume only goals this plugin paused, never a user's pause.
 	const pausedByPlugin = new Map();
+	// Subagent wait budget per agent inside probeWindowMs, and the turn where
+	// the "no new input" reminder was already shown.
+	const agentWaitAt = new Map();
+	const agentWaitHinted = new Map();
 
 	const agentKey = (exec) => {
 		const agent = exec && exec.agent;
@@ -620,6 +635,33 @@ function apply(ctx, config) {
 		}
 		return null;
 	};
+	const waitAgentCheck = (exec) => {
+		if (exec.name !== 'wait_agent') return null;
+		const a = argsOf(exec);
+		const timeout = typeof a.timeout_ms === 'number' ? a.timeout_ms : 30000;
+		if (timeout > cfg.perCallMaxMs) {
+			return {
+				kind: 'deny',
+				reason: '[wait-guard] wait_agent timeout_ms accepts at most ' + cfg.perCallMaxMs + 'ms here; got ' + timeout + 'ms (default is 30000). Do not wait in the foreground for a background subagent: end the turn with a text status - its completion notice opens the next turn.'
+			};
+		}
+		const key = agentKey(exec);
+		if (!key) return null;
+		const now = Date.now();
+		let st = agentWaitAt.get(key);
+		if (!st || now - st.windowStart > cfg.probeWindowMs) {
+			st = { windowStart: now, total: 0 };
+			agentWaitAt.set(key, st);
+		}
+		if (st.total + timeout > cfg.totalBudgetMs) {
+			return {
+				kind: 'deny',
+				reason: '[wait-guard] you have already waited ' + Math.round(st.total / 1000) + 's on subagents in the last ' + Math.round(cfg.probeWindowMs / 1000) + 's (budget ' + Math.round(cfg.totalBudgetMs / 1000) + 's). Stop waiting: end the turn; subagent completion notices open the next turn.'
+			};
+		}
+		st.total += timeout;
+		return null;
+	};
 
 	ctx.on('tools/pre-execute', (exec, next) => {
 		try {
@@ -631,6 +673,8 @@ function apply(ctx, config) {
 				if (impossible) return impossible;
 				const goalDenied = goalCheck(exec);
 				if (goalDenied) return goalDenied;
+				const waitDenied = waitAgentCheck(exec);
+				if (waitDenied) return waitDenied;
 				const denied = probeCheck(exec);
 				if (denied) return denied;
 			}
@@ -712,6 +756,21 @@ function apply(ctx, config) {
 				if (rec) {
 					inflight.delete(exec);
 					spent.set(rec.id, (spent.get(rec.id) || 0) + (Date.now() - rec.t0));
+				}
+				return next();
+			}
+			// wait_agent that timed out with no new input: the subagent is still
+			// working. Remind once per turn to end the turn and let the completion
+			// notice reopen it, instead of blocking again.
+			if (exec.name === 'wait_agent') {
+				const key = agentKey(exec);
+				const turn = currentTurn(exec);
+				if (key && result && Array.isArray(result.content) && (turn === undefined || agentWaitHinted.get(key) !== turn)) {
+					const text = result.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('');
+					if (/"timedOut"\s*:\s*true/.test(text)) {
+						agentWaitHinted.set(key, turn);
+						return { kind: 'accept', content: [...result.content, { type: 'text', text: WAIT_AGENT_HINT }] };
+					}
 				}
 				return next();
 			}
